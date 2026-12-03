@@ -376,7 +376,7 @@ s.gate_register(s.flops("nothing*"))
 
 Same rule as the legacy environment variables: accepted with a warning that
 names the scoped form and the removal release, refused under `--strict` now
-and in every mode from release `options.LEGACY_ENV_REMOVED_IN` (13) on. The
+and in every mode from release `options.LEGACY_ENV_REMOVED_IN` (14) on. The
 translated entries are printed (`[circt_flow] legacy ... -> scoped ...`),
 checked like scoped ones and emitted at the
 same place in the same text, so a legacy run builds the same pass command as

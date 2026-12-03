@@ -9,7 +9,9 @@
 #   yosys-abc                 ABC at patches/abc/BASE + patches/abc
 #   emap-bridge               mapper/tools/emap-bridge, against mockturtle at
 #                             the commit in patches/mockturtle-emap.patch
-#   sv2v                      zachjs/sv2v release v0.0.11
+#   sv2v                      persimmonsai-public/sv2v release v0.0.13-persimmons.1
+#                             (zachjs/sv2v with large-netlist speedups; the same
+#                             output as v0.0.11 on the flow's netlists)
 #
 # Build from an exported tree (it is the whole build context):
 #
@@ -70,8 +72,14 @@ RUN rev=$(sed -n '1s/.*mockturtle @ \([0-9a-f]\{40\}\).*/\1/p' patches/mockturtl
       -DMOCKTURTLE_DIR=/src/mockturtle \
  && cmake --build emap-build --target emap-bridge --parallel "$JOBS"
 
-RUN wget -q https://github.com/zachjs/sv2v/releases/download/v0.0.11/sv2v-Linux.zip \
+# sv2v: the persimmonsai-public/sv2v fork, for the flow's sv2v step on large mapped
+# netlists: faster and with far less memory than upstream v0.0.11 on them, with
+# byte-identical output.
+ARG SV2V_RELEASE=v0.0.13-persimmons.1
+ARG SV2V_SHA256=8e5ac80713440f05f534f255d3430dc47e9f5a9884aa4638bff6248d8c4cf5dd
+RUN wget -q https://github.com/persimmonsai-public/sv2v/releases/download/${SV2V_RELEASE}/sv2v-Linux-x86_64.zip \
       -O /tmp/sv2v.zip \
+ && echo "${SV2V_SHA256}  /tmp/sv2v.zip" | sha256sum -c - \
  && unzip -q /tmp/sv2v.zip -d /tmp/sv2v \
  && install -m 755 /tmp/sv2v/sv2v-Linux/sv2v /src/sv2v
 

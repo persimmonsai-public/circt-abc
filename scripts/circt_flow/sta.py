@@ -778,7 +778,9 @@ def _power_views(cfg, prof, ps, text, mods, modes, mode_names, corners,
                 pass
     doms = intent.domain_infos(prof, prof.default_rail, ps["domains"])
     des = intent.Design(text, top, doms,
-                        prof.rails[prof.default_rail].liberties, ls_libs)
+                        prof.rails[prof.default_rail].liberties, ls_libs,
+                        black_boxes=(ps.get("intent") or {}).get(
+                            "black_box_ports"))
     views: List[View] = []
     ndir = sta_dir / "netlists"
     ndir.mkdir(parents=True, exist_ok=True)

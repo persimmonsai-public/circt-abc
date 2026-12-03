@@ -329,7 +329,8 @@ def test_legacy_shim_removed_by_its_release():
         f"CURRENT_RELEASE {options.CURRENT_RELEASE} reached LEGACY_ENV_REMOVED_IN="
         f"{options.LEGACY_ENV_REMOVED_IN}: remove the legacy environment shim "
         "(options.py legacy_env, legacy_mode) in this release")
-    assert options.FIRST_RELEASE_WITH_REGISTRY + 2 == options.LEGACY_ENV_REMOVED_IN
+    # accepted in three releases (11 to 13; release 13 kept them one release longer than first planned)
+    assert options.FIRST_RELEASE_WITH_REGISTRY + 3 == options.LEGACY_ENV_REMOVED_IN
     # the registry ships in the release after the current one at the latest,
     # and the removal release is still ahead while the shim exists
     assert options.FIRST_RELEASE_WITH_REGISTRY <= options.CURRENT_RELEASE + 1

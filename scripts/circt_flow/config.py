@@ -443,7 +443,10 @@ def _default_settings():
 # about (they occur in existing pack flow configs).
 TOP_KEYS = {"design", "pdk", "pnr", "power", "sta", "vt_swap", "modes",
             "mapping_target", "multibit", "clock_gating", "fanout_buffer",
-            "wire_model", "shift_select", "options"}
+            "wire_model", "shift_select", "options",
+            # the run's ABC recipe and partition count (as the pack's flow:
+            # keys and the --abc-script-file / --partitions arguments)
+            "abc_script_file", "partitions"}
 TOLERATED_KEYS = {"abc"}
 
 
@@ -700,6 +703,20 @@ class FlowConfig:
                          pack.get("sv2v_docker_image", "circt-abc"))
         )
 
+        # the argument, else the flow.yaml's own key, else the environment
+        # and the pack, as before
+        if partitions is None and raw.get("partitions") is not None:
+            partitions = raw["partitions"]
+            if not isinstance(partitions, int) or partitions < 1:
+                raise ValueError(f"{config_path}: partitions must be a positive "
+                                 f"integer, got {partitions!r}")
+        if not abc_script_file and raw.get("abc_script_file"):
+            abc_script_file = Path(raw["abc_script_file"])
+            if not abc_script_file.is_absolute():
+                abc_script_file = config_path.parent / abc_script_file
+            if not abc_script_file.is_file():
+                raise FileNotFoundError(f"{config_path}: abc_script_file "
+                                        f"{abc_script_file} not found")
         resolved_partitions = (
             partitions if partitions is not None
             else int(env.get("ABC_PARTITIONS", pack.get("partitions", 1)))

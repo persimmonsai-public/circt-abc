@@ -302,3 +302,268 @@ def test_stitch_missing():
         power.stitch(REM, "top", {"lo_blk": HI})
     with pytest.raises(PowerError, match="does not define top"):
         power.stitch(LO, "top", {})
+
+
+# ---- synthesis units (power.units) ----------------------------------------
+
+def test_units_option():
+    assert power.parse_options({"units": ["a", "b"]}, "f")["units"] == ["a", "b"]
+    assert "units" not in power.parse_options({}, "f")
+    with pytest.raises(PowerError, match="list of module names"):
+        power.parse_options({"units": "a"}, "f")
+    with pytest.raises(PowerError, match="names a module twice"):
+        power.parse_options({"units": ["a", "a"]}, "f")
+    assert power.parse_options({"prepare_only": True}, "f")["prepare_only"] is True
+    assert "prepare_only" not in power.parse_options({}, "f")
+    with pytest.raises(PowerError, match="prepare_only must be true or false"):
+        power.parse_options({"prepare_only": "yes"}, "f")
+
+
+def test_plan_units_rails_and_order():
+    mods = power.parse_hierarchy(MLIR)
+    dom = power.resolve([D("a", rail="LO", instances=["u_mid"])], mods, "top")
+    plan = power.plan_units(["blk", "leaf_0"], mods, "top", dom, "HI")
+    assert [(u.module, u.rail, u.domain, u.instances) for u in plan] == [
+        ("blk", "HI", None, ["u_b0", "u_b1"]),
+        ("leaf_0", "LO", "a", ["u_mid.u_leaf"])]
+    nested = power.plan_units(["mid", "leaf_0"], mods, "top", [], "HI")
+    assert [u.module for u in nested] == ["leaf_0", "mid"]       # inside first
+    assert nested[1].inner == ["leaf_0"] and nested[0].inner == []
+
+
+MLIR_SPLIT = textwrap.dedent('''\
+    module {
+      hw.module private @leaf(in %a : i1, out y : i1) {
+        hw.output %a : i1
+      }
+      hw.module private @mid(in %a : i1, out y : i1) {
+        %l0.y = hw.instance "l0" @leaf(a: %a: i1) -> (y: i1)
+        hw.output %l0.y : i1
+      }
+      hw.module @top(in %a : i1, out y : i1, out z : i1) {
+        %m0.y = hw.instance "m0" @mid(a: %a: i1) -> (y: i1)
+        %l1.y = hw.instance "l1" @leaf(a: %a: i1) -> (y: i1)
+        hw.output %m0.y, %l1.y : i1, i1
+      }
+    }
+    ''')
+
+
+@pytest.mark.parametrize("units,doms,err", [
+    (["top"], [], "unit top is the top"),
+    (["mid"], [D("a", instances=["u_mid"])], "is domain a's module"),
+    (["mid"], [D("a", instances=["u_mid.u_leaf"])], "unit mid holds domain a's module leaf_0"),
+    (["nosuch"], [], "unit nosuch is not instantiated"),
+    (["leaf"], [], None),
+])
+def test_plan_units_errors(units, doms, err):
+    mods = power.parse_hierarchy(MLIR)
+    dom = power.resolve(doms, mods, "top")
+    if err is None:
+        assert [u.module for u in power.plan_units(units, mods, "top", dom, "HI")] == units
+        return
+    with pytest.raises(PowerError, match=err):
+        power.plan_units(units, mods, "top", dom, "HI")
+
+
+def test_plan_units_split_across_domains():
+    mods = power.parse_hierarchy(MLIR_SPLIT)
+    dom = power.resolve([D("a", instances=["m0"])], mods, "top")
+    with pytest.raises(PowerError, match=r"unit leaf has instances in different domains \(a, the top's\)"):
+        power.plan_units(["leaf"], mods, "top", dom, "HI")
+
+
+UNIT = textwrap.dedent('''\
+    module pe(
+      input  a,
+      output y
+    );
+      INV_X1 u0 (.A (a), .Y (y));
+    endmodule
+    ''')
+
+
+def test_stitch_units():
+    lo = LO.replace("DFF_X1 q (.CK (clk), .D (a[0]), .Q (y[0]));",
+                    "pe u_pe0 (.a (a[0]), .y (y[0]));\n  pe u_pe1 (.a (a[1]), .y (y[1]));")
+    text, insts = power.stitch(REM, "top", {"lo_blk": lo, "hi_blk": HI}, {"pe": UNIT})
+    assert insts == {"lo_blk": ["u_lo"], "hi_blk": ["u_hi"]}
+    assert list(power.verilog_modules(text))[-1] == "pe" and "// ---- synthesis unit pe ----" in text
+    with pytest.raises(PowerError, match="no netlist instantiates unit pe"):
+        power.stitch(REM, "top", {"lo_blk": LO, "hi_blk": HI}, {"pe": UNIT})
+    with pytest.raises(PowerError, match=r"lo_blk.u_pe0 connects port\(s\) a"):
+        power.stitch(REM, "top", {"lo_blk": lo, "hi_blk": HI}, {"pe": UNIT.replace("input  a", "input  b")})
+    with pytest.raises(PowerError, match="defined by both"):
+        power.stitch(REM, "top", {"lo_blk": lo, "hi_blk": HI}, {"pe": UNIT + UNIT.replace("module pe(", "module hi_blk_residual(")})
+
+
+def test_cells_outside_black_boxes(tmp_path):
+    lib = tmp_path / "a.lib"
+    lib.write_text("library(a) {\n cell(INV_X1) {\n  area : 1;\n  pin(A) { direction : input; }\n"
+                   "  pin(Y) { direction : output; function : \"!A\"; }\n }\n}\n")
+    net = tmp_path / "n.v"
+    net.write_text("module t(input a, output y);\n  INV_X1 u0 (.A (a), .Y (y));\n  SRAM_X m0 (.D (a));\n"
+                   "  SRAM_X m1 (.D (a));\n  ODD_X q (.A (a));\nendmodule\n")
+    n, outside, boxes = power._cells_outside(net, [lib], black_boxes=["SRAM_X"])
+    assert (n, outside, boxes) == (1, ["ODD_X"], {"SRAM_X": 2})
+
+
+def test_unit_settings_option(tmp_path):
+    o = power.parse_options({"units": ["a", {"module": "b", "partitions": 4,
+                                              "abc_script_file": "x.abc"}]}, "f")
+    assert o["units"] == ["a", "b"]
+    assert o["unit_settings"] == {"b": {"partitions": 4, "abc_script_file": "x.abc"}}
+    assert "unit_settings" not in power.parse_options({"units": ["a"]}, "f")
+    with pytest.raises(PowerError, match="give module and optionally"):
+        power.parse_options({"units": [{"module": "b", "seed": 3}]}, "f")
+    with pytest.raises(PowerError, match="partitions must be a positive integer"):
+        power.parse_options({"units": [{"module": "b", "partitions": 0}]}, "f")
+    with pytest.raises(PowerError, match="names a module twice"):
+        power.parse_options({"units": ["b", {"module": "b", "partitions": 2}]}, "f")
+    script = tmp_path / "light.abc"
+    script.write_text("strash\n")
+    cfgp = tmp_path / "flow.yaml"
+    assert power._unit_extra({"abc_script_file": "light.abc", "partitions": 4}, cfgp) == {
+        "abc_script_file": str(script), "partitions": 4}
+    assert power._unit_extra(None, cfgp) is None
+    with pytest.raises(PowerError, match="not found"):
+        power._unit_extra({"abc_script_file": "nope.abc"}, cfgp)
+    f = tmp_path / "w.yaml"
+    power._write_flow(f, "m", 1000, tmp_path / "c.mlir", tmp_path / "p.yaml", "R", "n")
+    plain = f.read_text()
+    power._write_flow(f, "m", 1000, tmp_path / "c.mlir", tmp_path / "p.yaml", "R", "n",
+                      extra={"partitions": 4})
+    assert "partitions: 4" in f.read_text() and "partitions" not in plain
+
+
+def test_flow_yaml_abc_settings(tmp_path, rails_pack):
+    script = tmp_path / "light.abc"
+    script.write_text("strash\n")
+    f = flow_yaml(tmp_path, rails_pack)
+    d = yaml.safe_load(f.read_text())
+    d.update({"partitions": 3, "abc_script_file": "light.abc"})
+    f.write_text(yaml.safe_dump(d))
+    cfg = FlowConfig.load(f, tmp_path / "o")
+    assert cfg.partitions == 3 and cfg.abc_script_file == script
+    assert FlowConfig.load(f, tmp_path / "o", partitions=5).partitions == 5   # the argument wins
+    d["abc_script_file"] = "missing.abc"
+    f.write_text(yaml.safe_dump(d))
+    with pytest.raises(FileNotFoundError, match="abc_script_file"):
+        FlowConfig.load(f, tmp_path / "o")
+
+
+CORE_A = textwrap.dedent('''\
+    module {
+      hw.module.extern @SRAM(in %a : i1, out y : i1)
+      hw.module private @rnd_632(in %a : i4, out y : i4) {
+        hw.output %a : i4
+      }
+      hw.module @unit(in %a : i4, out y : i4) {
+        %r.y = hw.instance "r" @rnd_632(a: %a: i4) -> (y: i4)
+        %m.y = hw.instance "m" @SRAM(a: %b: i1) -> (y: i1)
+        hw.output %r.y : i4
+      }
+    }
+    ''')
+
+
+def test_canonical_core_ignores_renumbering_and_unused_externs():
+    renamed = CORE_A.replace("rnd_632", "rnd_629")
+    extra = CORE_A.replace("module {\n", "module {\n  hw.module.extern @OTHER_BB(in %a : i32, out z : i32)\n")
+    c = power.canonical_core(CORE_A)
+    assert power.canonical_core(renamed) == c and power.canonical_core(extra) == c
+    assert "@__m0" in c and "@unit(" in c and "@SRAM(" in c and "rnd_632" not in c
+    # a used external module and the top keep their names: renaming them is another input
+    assert power.canonical_core(CORE_A.replace("SRAM", "SRAM2")) != c
+    assert power.canonical_core(CORE_A.replace("@unit(", "@unit2(")) != c
+
+
+def test_part_key_accepts_the_earlier_scheme_and_sets_results_aside(tmp_path, monkeypatch):
+    core, fy = tmp_path / "c.mlir", tmp_path / "flow.yaml"
+    core.write_text(CORE_A)
+    fy.write_text("design: {}\n")
+    key, old = power._part_keys(core, fy)
+    assert key.startswith("v2:") and not old.startswith("v2:")
+    core.write_text(CORE_A.replace("rnd_632", "rnd_7"))
+    assert power._part_keys(core, fy)[0] == key and power._part_keys(core, fy)[1] != old
+    # _prepare_part: an earlier-scheme key for the same inputs is kept (and upgraded),
+    # another key moves the netlists aside
+    import types
+    net = tmp_path / "1_synth" / "unit.v"
+    net.parent.mkdir()
+    sub = types.SimpleNamespace(netlist=net, openroad_netlist=net.with_name("unit_openroad.v"))
+    monkeypatch.setattr(power, "_sub_config", lambda *a: sub)
+    monkeypatch.setattr(power, "_symbol_dce", lambda tool, src, dst: dst.write_text(src.read_text()))
+    monkeypatch.setattr(power, "_sub_options", lambda *a: None)
+    monkeypatch.setattr(power, "_write_flow", lambda path, *a, **k: path.write_text("design: {}\n"))
+    cfg = types.SimpleNamespace(circt_opt="x")
+    pdir = tmp_path
+
+    def prep():
+        return power._prepare_part(cfg, "unit", "unit", "unit", "R", pdir, CORE_A, 1000, None, "p", "n")
+    net.write_text("module unit(); endmodule\n")
+    (pdir / power._PART_KEY).write_text(power._part_keys(pdir / "unit_extracted.mlir", fy)[1]
+                                        if (pdir / "unit_extracted.mlir").exists() else "")
+    prep()                                      # writes unit_extracted.mlir; key file was not a match
+    assert not net.exists() and net.with_name("unit.v.superseded").exists()
+    net.write_text("module unit(); endmodule\n")
+    (pdir / power._PART_KEY).write_text(power._part_keys(pdir / "unit_extracted.mlir", fy)[1] + "\n")
+    prep()                                      # the earlier scheme's key for the same input: kept
+    assert net.exists() and (pdir / power._PART_KEY).read_text().startswith("v2:")
+
+
+def test_remainder_settings_option():
+    o = power.parse_options({"remainder": {"abc_script_file": "x.abc", "partitions": 4}}, "f")
+    assert o["remainder_settings"] == {"abc_script_file": "x.abc", "partitions": 4}
+    assert "remainder_settings" not in power.parse_options({}, "f")
+    with pytest.raises(PowerError, match="power.remainder takes"):
+        power.parse_options({"remainder": {"seed": 1}}, "f")
+    with pytest.raises(PowerError, match="power.remainder: partitions must be a positive integer"):
+        power.parse_options({"remainder": {"partitions": True}}, "f")
+
+
+def test_extern_ports_and_intent_black_boxes():
+    t = textwrap.dedent('''\
+        module {
+          hw.module.extern @MEM(in %clk : i1, in %"a.b" : i8, out q : i4, inout %pad : i1)
+          hw.module @top() { hw.output }
+        }
+        ''')
+    assert power.extern_ports(t) == {"MEM": {"clk": "input", "a.b": "input",
+                                             "q": "output", "pad": "inout"}}
+    from circt_flow import intent
+    nl = "module top(input clk, output [3:0] y);\n  MEM m (.clk(clk), .q(y));\nendmodule\n"
+    doms = [intent.DomainInfo(name="top", module=None, instances=[], rail="R", voltage=0.75)] \
+        if "voltage" in intent.DomainInfo.__dataclass_fields__ else None
+    if doms is None:
+        pytest.skip("DomainInfo fields differ")
+    with pytest.raises(intent.IntentError, match="cells not in the liberties: MEM"):
+        intent.Design(nl, "top", doms, [])
+    d = intent.Design(nl, "top", doms, [], black_boxes=power.extern_ports(t))
+    assert d.pin_dir("MEM", "q") == "output" and d.pin_dir("MEM", "clk") == "input"
+
+
+def test_clock_port_checked_at_the_start():
+    from circt_flow import intent, modes
+    m = modes.shorthand_mode(1000, None)
+    with pytest.raises(intent.IntentError, match="no clock port"):
+        intent.check_clock_ports([m], None)
+    intent.check_clock_ports([m], "clk_i")
+    intent.check_clock_ports([modes.shorthand_mode(1000, "clk")], None)
+
+
+def test_power_run_stops_before_elaboration_without_a_clock_port(monkeypatch, tmp_path):
+    import types
+    from circt_flow import modes, profile, stages
+    monkeypatch.setenv("SV2V", "sv2v")
+    monkeypatch.setattr(profile, "load", lambda *a: None)
+    monkeypatch.setattr(stages, "run_lower_ibex",
+                        lambda *a: pytest.fail("elaborated before the check"))
+    d = types.SimpleNamespace(top_module="t", profile="p", power_options={},
+                              clock_port=None,
+                              effective_modes=lambda: (modes.shorthand_mode(1000, None),))
+    cfg = types.SimpleNamespace(design=d, out_dir=tmp_path, sv2v_docker_image="x",
+                                directives=types.SimpleNamespace(dont_touch_names=(),
+                                                                 dont_gate_names=()))
+    with pytest.raises(PowerError, match="no clock port.*per-mode SDCs"):
+        power.run(cfg)

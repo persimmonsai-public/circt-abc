@@ -444,7 +444,7 @@ def test_legacy_forms_and_scoped_form_build_the_same_commands(tmp_path):
     with redirect_stderr(io.StringIO()) as err:
         leg = _cfg(tmp_path / "a", env=_LEG)
     assert "syn.clock_gating.data_gate is a legacy form" in err.getvalue()
-    assert "release 13" in err.getvalue()
+    assert f"release {options.LEGACY_ENV_REMOVED_IN}" in err.getvalue()
     sco = _cfg(tmp_path / "b", {"syn.scoped": _SCOPED})
     cl = [x.replace(str(tmp_path / "a"), "<D>") for x in _struct_cmd(leg)]
     cs = [x.replace(str(tmp_path / "b"), "<D>") for x in _struct_cmd(sco)]

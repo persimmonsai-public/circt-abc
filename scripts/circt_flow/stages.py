@@ -72,6 +72,23 @@ def _run_plain(cmd: Sequence[str | Path], *, stdout: Path | None = None, env=Non
 _DONT_USE_CHECKED: set = set()
 
 
+_MAPPER_PASSES: dict = {}
+
+
+def _mapper_has_pass(tool, name: str) -> bool:
+    """Whether the circt-abc-opt binary `tool` registers pass `name` (asked
+    once per binary): a flow may run with a mapper built before the pass."""
+    key = str(tool)
+    if key not in _MAPPER_PASSES:
+        try:
+            out = subprocess.run([key, "--help"], capture_output=True,
+                                 text=True, timeout=120).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        _MAPPER_PASSES[key] = out
+    return f"--{name}" in _MAPPER_PASSES[key]
+
+
 def _mapper_tool(cfg) -> list:
     """The head of a circt-abc-opt command: the tool and its tool-wide options.
     syn.library.dont_use_structural: the profile's dont_use patterns (cell-name
@@ -594,6 +611,22 @@ def structural_mapping(cfg: FlowConfig) -> Path:
                + (f" map-final-min-width={S['syn.multipliers.map_final_min_width']}"
                   if S["syn.multipliers.map_final_min_width"] is not None else "")]
               if S["syn.multipliers.cells"] else []),
+            # comb.divu/modu/divs/mods (RTL `/` and `%` by a non-constant)
+            # become a restoring divider of compares, subtracts and muxes:
+            # CombToSynth cannot lower them, so without this the design does
+            # not map. On whenever the mapper has the pass (a no-op without
+            # division ops); an older mapper still fails on them as before.
+            *(["--lower-comb-divmod"]
+              if _mapper_has_pass(cfg.circt_abc_opt, "lower-comb-divmod")
+              else []),
+            # A side-effect-free scf.if the front end left (a procedural if
+            # assigning a whole struct in both branches) becomes muxes: the
+            # aggregate lowering cannot flatten a struct across its region,
+            # and the ABC bridge then fails on it. On whenever the mapper has
+            # the pass (a no-op without scf.if).
+            *(["--lower-scf-if-to-mux"]
+              if _mapper_has_pass(cfg.circt_abc_opt, "lower-scf-if-to-mux")
+              else []),
             # CIRCT_FLOW_ADD_CARRY_IN=1: a + b + zext(c), the conditional-
             # invert add/subtract form, becomes one {a,1} + {b,c} add so the
             # architecture below applies to ONE carry-propagate add.

@@ -244,6 +244,19 @@ def test_insert_level_shifters(mv_pack):
             if c.rule != "same_voltage"] == []
 
 
+def test_insertion_keeps_unconnected_pins_unconnected(mv_pack):
+    # an output left open (.Y()) has no bits; rewriting the top's connections after the insertion wrote it as
+    # the empty concatenation .Y({}), which no Verilog reader accepts
+    assert vn.expr_of([], vn.parse(NETLIST)["top"]) == ""
+    open_pin = NETLIST.replace("\tassign out1 = _q;", "\tTAND g_open(\n\t\t.A(_z),\n\t\t.B(b),\n\t\t.Y()\n\t);\n"
+                               "\tassign out1 = _q;")
+    prof = profile.load(mv_pack)
+    text, recs = intent.insert_level_shifters(design(prof, open_pin), intent.find_crossings(design(prof, open_pin)))
+    assert recs and "{}" not in text and ".Y()" in text
+    g = next(i for i in vn.parse(text)["top"].instances if i.name == "g_open")
+    assert dict(g.conns)["Y"] == ""
+
+
 def test_equivalence_catches_a_swap(mv_pack):
     prof = profile.load(mv_pack)
     cs = intent.find_crossings(design(prof))

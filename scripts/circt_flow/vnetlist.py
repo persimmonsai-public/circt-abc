@@ -304,7 +304,8 @@ def bit_str(b: Bit) -> str:
 def expr_of(bits: List[Bit], mod: Module) -> str:
     """A compact expression for `bits` (MSB first): whole vectors and
     descending runs of one vector as selects, constants as one literal per
-    run, a concatenation when there is more than one piece."""
+    run, a concatenation when there is more than one piece; no bits (an
+    unconnected pin) is the empty string."""
     pieces: List[str] = []
     i = 0
     while i < len(bits):
@@ -333,6 +334,8 @@ def expr_of(bits: List[Bit], mod: Module) -> str:
         else:
             pieces.append(f"{n}[{hi}:{lo}]")
         i = j
+    if not pieces:
+        return ""   # an unconnected pin: .P(), never the empty concatenation {}, which is not Verilog
     if len(pieces) == 1:
         return pieces[0]
     return "{" + ", ".join(pieces) + "}"

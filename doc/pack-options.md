@@ -25,7 +25,7 @@ Strict JSON, for example:
 ```json
 {
  "format": 1,
- "legacy_env_removed_in": 13,
+ "legacy_env_removed_in": 14,
  "namespaces": ["mytool"],
  "recipe_dir": "pnr/scripts",
  "recipe_dir_option": "mytool.scripts_dir",

@@ -225,13 +225,32 @@ struct FlatCtx {
   bool bad = false;
   Value badValue;
 };
-static constexpr unsigned kFlatBits = 256;
+// A FlatPlan's `ub` is a natural number, not a machine word: it is kept at the
+// width its value needs and widened by every sum and shift, so the bound of an
+// expression of any width is exact. It used to be a 256-bit word. A leaf wider
+// than that indexed past the word (APInt::setBit asserted on a 313-bit row),
+// and a sum or a shift that reached 2^256 wrapped, after which the
+// zero-extension test in flatExpand passed for an inner add that can wrap:
+// three free 255-bit addends under a zero-extension were merged through it.
+static APInt ubZero() { return APInt(1, 0); }
+static APInt ubAdd(const APInt &a, const APInt &b) {
+  unsigned w = std::max(a.getActiveBits(), b.getActiveBits()) + 1;
+  return a.zextOrTrunc(w) + b.zextOrTrunc(w);
+}
+static APInt ubShl(const APInt &a, unsigned shift) {
+  unsigned w = std::max(a.getActiveBits() + shift, 1u);
+  return a.zextOrTrunc(w).shl(shift);
+}
+// ub < 2^bits
+static bool ubBelowPow2(const APInt &ub, unsigned bits) {
+  return ub.getActiveBits() <= bits;
+}
 
 static unsigned useCount(Value v) { return std::distance(v.use_begin(), v.use_end()); }
 
 static FlatPlan flatLeaf(Value v) {
   FlatPlan p;
-  p.ub = APInt(kFlatBits, 0);
+  p.ub = ubZero();
   auto isZero = [&](Value x) {
     auto k = x.getDefiningOp<hw::ConstantOp>();
     return k && k.getValue().isZero();
@@ -259,7 +278,8 @@ static FlatPlan flatLeaf(Value v) {
   t.leaf = v;
   t.shift = shift;
   p.terms.push_back(t);
-  p.ub = rowUpperBound(v, kFlatBits).shl(shift);
+  unsigned wv = std::max(v.getType().getIntOrFloatBitWidth(), 1u);
+  p.ub = ubShl(rowUpperBound(v, wv), shift);
   return p;
 }
 
@@ -267,7 +287,7 @@ static FlatPlan flatExpand(FlatCtx &c, Value v, Operation *parent);
 
 static FlatPlan flatExpandAdd(FlatCtx &c, ValueRange ops, Operation *parent) {
   FlatPlan out;
-  out.ub = APInt(kFlatBits, 0);
+  out.ub = ubZero();
   SmallVector<bool> used(ops.size(), false);
   for (unsigned i = 0; i < ops.size(); ++i) {
     auto r0 = dyn_cast<OpResult>(ops[i]);
@@ -295,7 +315,7 @@ static FlatPlan flatExpandAdd(FlatCtx &c, ValueRange ops, Operation *parent) {
     for (Value row : comp.getInputs()) {
       FlatPlan l = flatExpand(c, row, comp);
       out.terms.append(l.terms.begin(), l.terms.end());
-      out.ub += l.ub;
+      out.ub = ubAdd(out.ub, l.ub);
     }
   }
   for (unsigned i = 0; i < ops.size(); ++i) {
@@ -303,7 +323,7 @@ static FlatPlan flatExpandAdd(FlatCtx &c, ValueRange ops, Operation *parent) {
       continue;
     FlatPlan p = flatExpand(c, ops[i], parent);
     out.terms.append(p.terms.begin(), p.terms.end());
-    out.ub += p.ub;
+    out.ub = ubAdd(out.ub, p.ub);
   }
   return out;
 }
@@ -343,14 +363,14 @@ static FlatPlan flatExpand(FlatCtx &c, Value v, Operation *parent) {
     FlatCtx trial = c;
     trial.visits[v].insert(parent);
     FlatPlan p = flatExpand(trial, x, def);
-    if (first > 0 && !p.ub.ult(APInt::getOneBitSet(kFlatBits, Wx)))
+    if (first > 0 && !ubBelowPow2(p.ub, Wx))
       return flatLeaf(v);
     c = trial;
     c.consumedValues.push_back(v);
     c.consumedOps.push_back(def);
     for (auto &t : p.terms)
       t.shift += lo;
-    p.ub = p.ub.shl(lo);
+    p.ub = ubShl(p.ub, lo);
     return p;
   }
   if (auto mx = dyn_cast<comb::MuxOp>(def)) {

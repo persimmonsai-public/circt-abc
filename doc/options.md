@@ -6,13 +6,13 @@ Precedence, highest first: argument (`--set NAME=VALUE`), legacy environment var
 
 ## Deprecation
 
-The legacy `CIRCT_FLOW_*` / `CIRCT_VT_*` variables are accepted, with one warning each naming the replacing attribute, in release 11 (the release that ships this registry) and release 12; from release 13 on they are refused (`options.LEGACY_ENV_REMOVED_IN`). `--strict` refuses them now, and refuses any unknown `CIRCT_FLOW_*` / `CIRCT_VT_*` name in the environment.
+The legacy `CIRCT_FLOW_*` / `CIRCT_VT_*` variables are accepted, with one warning each naming the replacing attribute, in release 11 (the release that ships this registry) through release 13; from release 14 on they are refused (`options.LEGACY_ENV_REMOVED_IN`). `--strict` refuses them now, and refuses any unknown `CIRCT_FLOW_*` / `CIRCT_VT_*` name in the environment.
 
 Legacy values are read exactly as the old code read them: a flag is `1` or `0` (anything else is an error; earlier releases read it as off, or as on for a default-on flag); a number has no blank and no leading zero; an empty value is unset, except `CIRCT_FLOW_ADDER_ARCH=` (empty), which keeps its old meaning (set-adder-arch runs with an empty arch). A pack's `flow.env` (legacy names) is a tech-pack default: it ranks below the flow.yaml and the environment (before the registry it was copied into the process environment, above the flow.yaml's shift_select keys, and was inherited by child processes); `--strict` refuses it.
 
 ## Release procedure
 
-Every public release bumps `CURRENT_RELEASE` in `scripts/circt_flow/options.py` (now 11) in the same commit as the release. `tests/test_options.py::test_legacy_shim_removed_by_its_release` fails while `CURRENT_RELEASE >= LEGACY_ENV_REMOVED_IN` and any option still has a legacy variable: the release that reaches it must first remove the shim (`legacy_env`, `legacy_mode`, `INTERFACE_VARS` stay).
+Every public release bumps `CURRENT_RELEASE` in `scripts/circt_flow/options.py` (now 13) in the same commit as the release. `tests/test_options.py::test_legacy_shim_removed_by_its_release` fails while `CURRENT_RELEASE >= LEGACY_ENV_REMOVED_IN` and any option still has a legacy variable: the release that reaches it must first remove the shim (`legacy_env`, `legacy_mode`, `INTERFACE_VARS` stay).
 
 Options marked pack-only are recorded from the tech pack's `flow:` section for the record; `--set` and `options:` refuse them.
 

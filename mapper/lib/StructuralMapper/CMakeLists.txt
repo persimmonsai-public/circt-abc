@@ -15,6 +15,8 @@ add_mlir_library(CirctAbcStructuralMapper
   DecodeMuxChainsPass.cpp
   LowerBarrelShiftsPass.cpp
   LowerCarryInAddsPass.cpp
+  LowerCombDivModPass.cpp
+  LowerScfIfToMuxPass.cpp
   MapPrefixAddersPass.cpp
   MapShiftSelectPass.cpp
   SetAdderArchPass.cpp
@@ -54,4 +56,5 @@ add_mlir_library(CirctAbcStructuralMapper
   CIRCTComb
   CIRCTSeq
   CIRCTLLHD
+  MLIRSCFDialect
 )

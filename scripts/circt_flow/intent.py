@@ -285,10 +285,15 @@ class Design:
 
     def __init__(self, text: str, top: str, domains: Sequence[DomainInfo],
                  libs: Sequence[Path], ls_libs: Sequence[Path] = (),
-                 shifters: Optional[Dict[str, Tuple[str, str]]] = None):
+                 shifters: Optional[Dict[str, Tuple[str, str]]] = None,
+                 black_boxes: Optional[Dict[str, Dict[str, str]]] = None):
         """`shifters`: {instance: (from domain, to domain)} of level
         shifters already in the top: their input side is in the first,
-        their output side in the second."""
+        their output side in the second. `black_boxes`: {module: {port:
+        direction}} of the design's external modules no liberty defines
+        (memory macros): their instances are in the domain they sit in, as
+        a cell's."""
+        self.black_boxes = dict(black_boxes or {})
         self.text = text
         self.shifters = dict(shifters or {})
         self.mods = vn.parse(text)
@@ -319,7 +324,7 @@ class Design:
         used = {i.cell for i in self.tmod.instances} - set(self.mods)
         self.cells = liberty_cells(list(libs) + list(ls_libs), used)
         self.ls_cells = liberty_cells(ls_libs) if ls_libs else {}
-        missing = sorted(used - set(self.cells))
+        missing = sorted(used - set(self.cells) - set(self.black_boxes))
         if missing:
             raise IntentError(f"{top}: cells not in the liberties: "
                               + ", ".join(missing[:10]))
@@ -328,7 +333,9 @@ class Design:
         if cell in self.mods:
             return self.mods[cell].port_dir(pin)
         c = self.cells.get(cell) or self.ls_cells.get(cell)
-        return c.pins.get(pin) if c else None
+        if c:
+            return c.pins.get(pin)
+        return self.black_boxes.get(cell, {}).get(pin)
 
     def domain_of(self, ep) -> str:
         if ep[0] == "port":
@@ -699,6 +706,16 @@ def write_upf(path: Path, des: Design, crossings: List[Crossing],
 # ---------------------------------------------------------------------------
 
 
+def check_clock_ports(modes, clock_port: Optional[str]) -> None:
+    """The per-mode SDCs need each clock's port: a mode without an SDC file
+    (the clock_period_ps shorthand) takes it from pnr.clock_port."""
+    for m in modes:
+        if m.sdc is None and any(not c.ports for c in m.clocks.values()) \
+                and not clock_port:
+            raise IntentError("the shorthand mode has no clock port "
+                              "(set pnr.clock_port)")
+
+
 def write_mode_sdcs(out_dir: Path, modes, top: str, time_unit: str,
                     clock_port: Optional[str] = None,
                     inputs: Sequence[str] = (), outputs: Sequence[str] = ()
@@ -721,12 +738,10 @@ def write_mode_sdcs(out_dir: Path, modes, top: str, time_unit: str,
                 for c in m.clocks.values())
                 + "\n" + Path(m.sdc).read_text())
         else:
+            check_clock_ports([m], clock_port)
             body = ""
             for c in m.clocks.values():
                 port = " ".join(c.ports) or clock_port
-                if not port:
-                    raise IntentError("the shorthand mode has no clock port "
-                                      "(set pnr.clock_port)")
                 body += (f"create_clock -name {c.name} -period "
                          f"{c.period_ps / k:g} [get_ports {port}]\n")
                 ins = [i for i in inputs if i not in (c.ports or (port,))]
@@ -758,7 +773,8 @@ def domain_infos(prof, top_rail: str, records: Sequence[dict]
 
 
 def run(cfg, prof, records: Sequence[dict], insert: bool = False,
-        ground: str = "VSS") -> dict:
+        ground: str = "VSS",
+        black_boxes: Optional[Dict[str, Dict[str, str]]] = None) -> dict:
     """Crossings, UPF, per-mode SDCs and (with `insert`) level shifters
     for a stitched power-flow run. Returns the record power_domains.json
     keeps under `intent`."""
@@ -771,7 +787,8 @@ def run(cfg, prof, records: Sequence[dict], insert: bool = False,
     doms = domain_infos(prof, prof.default_rail, records)
     libs = prof.rails[prof.default_rail].liberties
     text = nl.read_text()
-    des = Design(text, top, doms, libs, prof.level_shifters)
+    des = Design(text, top, doms, libs, prof.level_shifters,
+                 black_boxes=black_boxes)
     crossings = find_crossings(des)
     need = [c for c in crossings if c.rule != "same_voltage"]
     print(f"[power] crossings: {len(crossings)} net(s) cross domains, "
@@ -779,6 +796,12 @@ def run(cfg, prof, records: Sequence[dict], insert: bool = False,
     for line in summarize(crossings):
         print(f"[power]   {line}")
     rec = {"crossings": [c.record() for c in crossings]}
+    if black_boxes:
+        # the pin directions of the black boxes in the top, for the views
+        # that read this record later (sta)
+        used = {i.cell for i in des.tmod.instances}
+        rec["black_box_ports"] = {m: p for m, p in black_boxes.items()
+                                  if m in used}
     inserted: List[dict] = []
     if insert and not need:
         print("[power] level shifters: no crossing needs one; the netlist "
@@ -794,7 +817,7 @@ def run(cfg, prof, records: Sequence[dict], insert: bool = False,
         keep.write_text(text)
         new_des = Design(shifted, top, doms, libs, prof.level_shifters,
                          {r["instance"]: (r["from_domain"], r["to_domain"])
-                          for r in inserted})
+                          for r in inserted}, black_boxes=black_boxes)
         ls_pins = {r["cell"]: shifter_pins(des.ls_cells[r["cell"]])
                    for r in inserted}
         probs = check_equivalent(text, shifted, top, des.pin_dir,

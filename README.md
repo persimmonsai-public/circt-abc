@@ -103,6 +103,65 @@ against ORFS's own synthesis are next.
 
 ## Changes in this release
 
+Release 13. A design that mapped under release 12 gets the same commands
+and netlist, except where one of the two fixes below applies.
+
+* Division and remainder by a variable (`lower-comb-divmod`): RTL `/` and
+  `%` by a value that is not a constant now map, as a restoring divider
+  (doc/passes.md). Before, the mapping stopped on them.
+* A procedural `if` that assigns a whole value in both branches
+  (`lower-scf-if-to-mux`): the `scf.if` the front end leaves becomes muxes.
+  Before, a struct result stopped the mapping. Both passes run first in the
+  structural stage whenever the mapper binary has them.
+* Fix, `map-compressor-cells` with `flatten-adds`: the upper bounds that
+  decide whether a zero-extended inner add may be merged into the outer
+  tree were held in a 256-bit word. A leaf wider than 256 bits stopped the
+  pass with an assertion, and a sum of bounds past 2^256 wrapped, which
+  let an inner add that can overflow be merged and changed the function.
+  The bounds are now exact.
+* Multi-voltage flow (`power:`, `scripts/circt_flow/power.py`):
+  * Synthesis units (`power.units`): a module listed there is synthesized
+    once as its own top, on the rail of the domain its instances sit in,
+    and is a black box everywhere else. A large domain built from
+    identical rows of identical elements is then one synthesis per
+    distinct unit instead of one flat run. An entry may be
+    `{module, abc_script_file, partitions}` to give that unit its own ABC
+    recipe and partition count; `power.remainder` does the same for the
+    rest of the design.
+  * Parts prepared, then run or reused: every unit, domain and the
+    remainder is first prepared (its cut, core and a standalone
+    `flow.yaml`, keyed by their content). A part whose key and netlists are
+    unchanged is reused. `power.prepare_only` stops after preparing, so the
+    parts can run as separate jobs and a later run stitches them. A key
+    does not change when the elaboration renumbers modules elsewhere in
+    the design; when it does change, the part's earlier netlists are kept
+    aside (`*.superseded`), not deleted.
+  * The OpenSTA netlist is stitched from the parts' own instead of
+    converting the whole stitched netlist at once.
+  * Black boxes: modules no rail liberty defines (memory macros, IP
+    stubs) are counted per part, and the power-intent step accepts their
+    instances in the top, with pin directions from their declarations.
+  * The clock ports the per-mode SDCs need are checked at the start of
+    the run, not after synthesis.
+  * Fix, level-shifter insertion: a pin left unconnected was written as
+    `.P({})`, which is not Verilog; it is written `.P()`.
+* Fix, the P&R clock-tree recipe (`pnr_tcl/cts_recipe.tcl`, merged after
+  release 12): physical-only cells (end caps, well taps, fillers) have no
+  liberty cell, and the recipe's walks over the instances stopped on them
+  (STA-2201); they are skipped.
+* `flow.yaml` may set `abc_script_file` and `partitions` at the top
+  level, as the pack's `flow:` keys and the command-line arguments do (the
+  argument still wins, then the `flow.yaml`).
+* Docker image: sv2v comes from the fork `persimmonsai-public/sv2v`
+  (`v0.0.13-persimmons.1`), faster and with far less memory on large
+  mapped netlists, with identical output.
+* Deprecation: release 12 announced that this release would refuse the
+  `CIRCT_FLOW_*` / `CIRCT_VT_*` environment variables. They are accepted,
+  with a warning, for one more release; release 14 refuses them
+  (`options.LEGACY_ENV_REMOVED_IN`).
+
+## Changes in release 12
+
 Release 12. The new mapping options are off by default; without them the
 stages build the commands of release 11 and give its netlist.
 
@@ -172,7 +231,7 @@ stages build the commands of release 11 and give its netlist.
   per changed instance; it is parsed once.
 * Deprecation, as announced: this is the last release that accepts the
   `CIRCT_FLOW_*` / `CIRCT_VT_*` environment variables (with a warning);
-  release 13 refuses them.
+  release 13 refuses them. (Deferred: release 14 refuses them; see release 13.)
 
 ## Changes in release 11
 

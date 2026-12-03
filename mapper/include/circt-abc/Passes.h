@@ -150,6 +150,14 @@ std::unique_ptr<mlir::OperationPass<mlir::ModuleOp>> createMapPrefixAddersPass()
 /// See Passes.td's MapShiftSelect description.
 std::unique_ptr<mlir::OperationPass<mlir::ModuleOp>> createMapShiftSelectPass();
 
+/// See Passes.td's LowerCombDivMod description.
+std::unique_ptr<mlir::OperationPass<circt::hw::HWModuleOp>>
+createLowerCombDivModPass();
+
+/// See Passes.td's LowerScfIfToMux description.
+std::unique_ptr<mlir::OperationPass<circt::hw::HWModuleOp>>
+createLowerScfIfToMuxPass();
+
 /// See Passes.td's LowerCarryInAdds description.
 std::unique_ptr<mlir::OperationPass<circt::hw::HWModuleOp>>
 createLowerCarryInAddsPass();

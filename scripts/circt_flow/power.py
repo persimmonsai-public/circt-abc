@@ -44,6 +44,22 @@ files for place and route (<out>/sdc/<mode>.sdc) and, with
 the OpenSTA netlist. With --sta or `sta:`, multi-corner multi-mode timing
 per domain (sta.py). `power: {ground: VSS}` names the UPF's ground supply.
 
+With `power: {units: [<module>, ...]}`, the design is partitioned for
+synthesis beyond the domains: each listed (elaborated) module is
+synthesized once as its own top (<out>/units/<module>/), on the rail of the
+domain its instances sit in (the default rail outside every domain), before
+anything that instantiates it, and is a black box in every other cut (the
+domains, the remainder and other units); the stitch adds one definition of
+it. A large domain (an array of identical rows of identical elements) is
+then one synthesis per distinct unit rather than one flat run. An entry may
+be {module: <name>, abc_script_file: <path>, partitions: <n>}: that unit's
+own ABC recipe and partition count (written into its generated flow.yaml);
+`power: {remainder: {abc_script_file: <path>, partitions: <n>}}` does the
+same for the rest of the design. Refused: a
+unit that is the top, a domain module or holds one, and a unit with
+instances in different domains. No optimization crosses a unit boundary.
+power_domains.json lists the units (rail, domain, instances, netlist).
+
 Not yet: a domain module that is also instantiated outside its domain,
 nested domains, `--pnr`, and --dont-touch/--dont-gate directives.
 """
@@ -63,7 +79,8 @@ from typing import Dict, List, Optional, Tuple
 import yaml
 
 DOMAIN_KEYS = {"name", "rail", "instances", "instance", "module", "clocks"}
-POWER_KEYS = {"domains", "insert_level_shifters", "ground"}
+POWER_KEYS = {"domains", "insert_level_shifters", "ground", "units",
+              "prepare_only", "remainder"}
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PATH = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)*$")
 
@@ -171,6 +188,16 @@ def parse_power(d, prof, where) -> Tuple[Domain, ...]:
     return tuple(out)
 
 
+def _check_abc_settings(sets: dict, where: str) -> None:
+    if "partitions" in sets and (not isinstance(sets["partitions"], int)
+                                 or isinstance(sets["partitions"], bool)
+                                 or sets["partitions"] < 1):
+        raise PowerError(f"{where}: partitions must be a positive integer")
+    if "abc_script_file" in sets and not isinstance(sets["abc_script_file"],
+                                                    str):
+        raise PowerError(f"{where}: abc_script_file must be a path")
+
+
 def parse_options(d, where, prof=None) -> dict:
     """The power: section's options: insert_level_shifters (default false)
     and ground (the ground supply's name in the UPF, default VSS; not one
@@ -186,7 +213,48 @@ def parse_options(d, where, prof=None) -> dict:
     if prof is not None and ground in getattr(prof, "rails", {}):
         raise PowerError(f"{where}: power.ground {ground} is also a rail of "
                          f"{prof.name}; name the ground supply differently")
-    return {"insert_level_shifters": ins, "ground": ground}
+    raw_units = d.get("units", [])
+    if not isinstance(raw_units, list):
+        raise PowerError(f"{where}: power.units must be a list of module "
+                         "names")
+    # an entry is a module name, or {module: <name>, abc_script_file: <path>,
+    # partitions: <n>}: that unit's own ABC recipe and partition count
+    units, unit_settings = [], {}
+    for u in raw_units:
+        if isinstance(u, dict):
+            bad = set(u) - {"module", "abc_script_file", "partitions"}
+            if bad or not isinstance(u.get("module"), str):
+                raise PowerError(f"{where}: power.units entry {u!r}: give "
+                                 "module and optionally abc_script_file, "
+                                 "partitions")
+            sets = {k: v for k, v in u.items() if k != "module"}
+            _check_abc_settings(sets, f"{where}: power.units {u['module']}")
+            u = u["module"]
+            if sets:
+                unit_settings[u] = sets
+        if not isinstance(u, str) or not _NAME.match(u):
+            raise PowerError(f"{where}: power.units must be a list of module "
+                             "names")
+        units.append(u)
+    if len(set(units)) != len(units):
+        raise PowerError(f"{where}: power.units names a module twice")
+    # power.remainder: {abc_script_file, partitions}, the rest of the design's
+    # own ABC recipe and partition count, as a unit entry's
+    rem = d.get("remainder")
+    if rem is not None:
+        if not isinstance(rem, dict) or set(rem) - {"abc_script_file",
+                                                    "partitions"}:
+            raise PowerError(f"{where}: power.remainder takes "
+                             "abc_script_file and partitions")
+        _check_abc_settings(rem, f"{where}: power.remainder")
+    prep = d.get("prepare_only", False)
+    if not isinstance(prep, bool):
+        raise PowerError(f"{where}: power.prepare_only must be true or false")
+    return {"insert_level_shifters": ins, "ground": ground,
+            **({"units": list(units)} if units else {}),
+            **({"unit_settings": unit_settings} if unit_settings else {}),
+            **({"remainder_settings": dict(rem)} if rem else {}),
+            **({"prepare_only": True} if prep else {})}
 
 
 def _check_nesting(paths: List[Tuple[str, str]]) -> None:
@@ -217,6 +285,29 @@ class Module:
     extern: bool
     public: bool
     instances: List[Tuple[str, str]]  # (instance name, module)
+
+
+_EXT_PORT = re.compile(r'(?:^|,\s*)(in|out|inout)\s+%?("(?:[^"\\]|\\.)*"|[\w$.]+)')
+
+
+def extern_ports(text: str) -> Dict[str, Dict[str, str]]:
+    """{external module: {port: input|output|inout}} of a core MLIR file's
+    hw.module.extern declarations (memory macros, IP stubs): the pin
+    directions of black boxes no liberty defines."""
+    out: Dict[str, Dict[str, str]] = {}
+    for m in _MOD_HDR.finditer(text):
+        if not m.group("ext"):
+            continue
+        # the port list: up to the parenthesis closing the one the header opened
+        i, depth = m.end(), 1
+        while i < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[i], 0)
+            i += 1
+        ports = {}
+        for k, n in _EXT_PORT.findall(text[m.end():i - 1]):
+            ports[n.strip('"')] = {"in": "input", "out": "output"}.get(k, k)
+        out[m.group("name")] = ports
+    return out
 
 
 def parse_hierarchy(text: str) -> Dict[str, Module]:
@@ -326,6 +417,86 @@ def resolve(domains, mods: Dict[str, Module], top: str) -> List[Resolved]:
     return out
 
 
+def reachable(mods: Dict[str, Module], root: str) -> List[str]:
+    """`root` and every non-extern module it instantiates, transitively."""
+    seen, todo = [], [root]
+    while todo:
+        m = todo.pop()
+        if m in seen or m not in mods or mods[m].extern:
+            continue
+        seen.append(m)
+        todo += [t for _, t in mods[m].instances]
+    return seen
+
+
+@dataclass
+class Unit:
+    module: str
+    rail: str
+    domain: Optional[str]          # the domain it sits in, None: the top's
+    instances: List[str]           # hierarchical instance paths
+    inner: List[str]               # the units it instantiates, transitively
+
+
+def plan_units(units: List[str], mods: Dict[str, Module], top: str,
+               resolved: List[Resolved], default_rail: str) -> List[Unit]:
+    """The synthesis units (power.units), in the order they are built:
+    every unit after the units inside it. A unit is one elaborated module,
+    synthesized once on the rail of the domain all of its instances sit in
+    (the default rail outside every domain), and a black box wherever it is
+    instantiated. Refused: a unit that is the top, a domain module or holds
+    one; that is not instantiated; whose instances are in different
+    domains."""
+    paths = instance_paths(mods, top)
+    by_module: Dict[str, List[str]] = {}
+    for p, m in paths.items():
+        by_module.setdefault(m, []).append(p)
+    dom_mods = {r.module: r for r in resolved}
+    dom_paths = [(p, r) for r in resolved for p in r.instances]
+    plan: Dict[str, Unit] = {}
+    for u in units:
+        if u == top:
+            raise PowerError(f"power: unit {u} is the top")
+        if u in dom_mods:
+            raise PowerError(f"power: unit {u} is domain "
+                             f"{dom_mods[u].domain.name}'s module; a domain "
+                             "is synthesized on its own already")
+        if u not in by_module:
+            cand = sorted(m for m in by_module
+                          if re.fullmatch(re.escape(u) + r"_\d+", m))
+            raise PowerError(
+                f"power: unit {u} is not instantiated under {top}"
+                + (f" (elaborated parameterizations: {', '.join(cand)})"
+                   if cand else ""))
+        held = [m for m in reachable(mods, u) if m in dom_mods]
+        if held:
+            raise PowerError(f"power: unit {u} holds domain "
+                             f"{dom_mods[held[0]].domain.name}'s module "
+                             f"{held[0]}; a unit is on one rail")
+        where = set()
+        for p in by_module[u]:
+            home = next((r for q, r in dom_paths
+                         if p.startswith(q + ".")), None)
+            where.add(home.domain.name if home else None)
+        if len(where) != 1:
+            raise PowerError(
+                f"power: unit {u} has instances in different domains ("
+                + ", ".join(sorted(w or "the top's" for w in where))
+                + "); a unit is synthesized once, on one rail")
+        dom = where.pop()
+        rail = next(r.domain.rail for r in resolved
+                    if r.domain.name == dom) if dom else default_rail
+        plan[u] = Unit(u, rail, dom, sorted(by_module[u]), [])
+    for u in plan.values():
+        u.inner = [m for m in reachable(mods, u.module)[1:] if m in plan]
+    order: List[Unit] = []
+    while len(order) < len(plan):
+        ready = [u for u in plan.values() if u not in order
+                 and all(plan[i] in order for i in u.inner)]
+        order += sorted(ready, key=lambda u: u.module)
+    return order
+
+
 # ---------------------------------------------------------------------------
 # Splitting the elaborated design
 # ---------------------------------------------------------------------------
@@ -409,51 +580,72 @@ def _instances_of(body: str, module: str) -> List[Tuple[str, List[str]]]:
     return res
 
 
-def stitch(remainder: str, top: str, domains: Dict[str, str]) -> Tuple[str, dict]:
+def stitch(remainder: str, top: str, domains: Dict[str, str],
+           units: Optional[Dict[str, str]] = None) -> Tuple[str, dict]:
     """One hierarchical netlist: the remainder (top `top`, instantiating
-    each domain module as a black box) and each domain module's own
-    netlist, keyed by module name. Checks that every domain module is
-    defined by its netlist and instantiated by the remainder with ports it
-    has, and that no module is defined twice. Returns the netlist and
-    {module: [instance names in the top module]}."""
+    each domain module as a black box), each domain module's own netlist,
+    keyed by module name, and each synthesis unit's (power.units; a black
+    box in the remainder, a domain or another unit). Checks that every part
+    defines its module and is instantiated somewhere with ports it has,
+    that a domain module is instantiated by the remainder, and that no
+    module is defined twice. Returns the netlist and {domain module:
+    [instance names in the top module]}."""
+    units = dict(units or {})
     rem = verilog_modules(remainder)
     if top not in rem:
         raise PowerError(f"stitch: the remainder netlist does not define "
                          f"{top}")
     defined = {m: "remainder" for m in rem}
+    bodies = {("remainder", m): b for m, (_, b) in rem.items()}
+    part_mods: Dict[str, dict] = {}
+    for kind, parts in (("domain module", domains), ("unit", units)):
+        for mod, text in parts.items():
+            dm = verilog_modules(text)
+            if mod not in dm:
+                raise PowerError(f"stitch: the netlist for {kind} {mod} "
+                                 "does not define it")
+            for m in dm:
+                if m in defined:
+                    raise PowerError(f"stitch: module {m} is defined by both "
+                                     f"{defined[m]} and {kind} {mod}")
+                defined[m] = f"{kind} {mod}"
+                bodies[(mod, m)] = dm[m][1]
+            part_mods[mod] = dm
     insts: Dict[str, List[str]] = {}
-    for mod, text in domains.items():
-        dm = verilog_modules(text)
-        if mod not in dm:
-            raise PowerError(f"stitch: the netlist for domain module {mod} "
-                             "does not define it")
-        for m in dm:
-            if m in defined:
-                raise PowerError(f"stitch: module {m} is defined by both "
-                                 f"{defined[m]} and domain module {mod}")
-            defined[m] = mod
-        ports = set(dm[mod][0])
-        found = []
-        for name, (_, body) in rem.items():
-            for inst, conn in _instances_of(body, mod):
-                bad = sorted(set(conn) - ports)
-                if bad:
-                    raise PowerError(
-                        f"stitch: {name}.{inst} connects port(s) "
-                        f"{', '.join(bad)} that {mod}'s netlist does not "
-                        "have")
-                if name == top:
-                    found.append(inst)
-        if not found and not any(_instances_of(b, mod)
-                                 for _, b in rem.values()):
-            raise PowerError(f"stitch: the remainder does not instantiate "
-                             f"domain module {mod}")
-        insts[mod] = found
+    for kind, parts in (("domain module", domains), ("unit", units)):
+        for mod in parts:
+            ports = set(part_mods[mod][mod][0])
+            found, anywhere = [], False
+            for (owner, name), body in bodies.items():
+                if owner == mod:
+                    continue
+                for inst, conn in _instances_of(body, mod):
+                    anywhere = True
+                    bad = sorted(set(conn) - ports)
+                    if bad:
+                        raise PowerError(
+                            f"stitch: {name}.{inst} connects port(s) "
+                            f"{', '.join(bad)} that {mod}'s netlist does not "
+                            "have")
+                    if owner == "remainder" and name == top:
+                        found.append(inst)
+            if kind == "domain module":
+                if not any(_instances_of(b, mod) for _, b in rem.values()):
+                    raise PowerError(f"stitch: the remainder does not "
+                                     f"instantiate domain module {mod}")
+                insts[mod] = found
+            elif not anywhere:
+                raise PowerError(f"stitch: no netlist instantiates unit "
+                                 f"{mod}")
     parts = [f"// Hierarchical netlist of {top}, stitched by "
              "circt_flow.power: the remainder, then one module per power "
-             "domain.\n", remainder.rstrip() + "\n"]
+             "domain" + (" and per synthesis unit" if units else "")
+             + ".\n", remainder.rstrip() + "\n"]
     for mod, text in domains.items():
         parts.append(f"\n// ---- power domain module {mod} ----\n")
+        parts.append(text.rstrip() + "\n")
+    for mod, text in units.items():
+        parts.append(f"\n// ---- synthesis unit {mod} ----\n")
         parts.append(text.rstrip() + "\n")
     return "".join(parts), insts
 
@@ -473,7 +665,8 @@ def _sha256(p: Path) -> str:
 
 def _write_flow(path: Path, top: str, period: int, core: Path,
                 profile: Path, rail: str, note: str,
-                target: Optional[int] = None) -> None:
+                target: Optional[int] = None,
+                extra: Optional[dict] = None) -> None:
     design = {"top_module": top, "clock_period_ps": period,
               "core_mlir": core.name}
     if target is not None:
@@ -483,7 +676,9 @@ def _write_flow(path: Path, top: str, period: int, core: Path,
          "pdk": {"profile": str(profile), "rail": rail},
          # The stitched netlist is buffered per module after the intent
          # step (fanout.run_power), not each domain's own.
-         "fanout_buffer": False},
+         "fanout_buffer": False,
+         # a unit's own ABC recipe / partition count (power.units entry)
+         **(extra or {})},
         sort_keys=False))
 
 
@@ -517,15 +712,8 @@ def domain_timing(cfg, text: str, top: str, name: str, rail: str,
     return rec
 
 
-def _sub_run(parent, flow_yaml: Path, out: Path):
-    """The ordinary single-domain flow on a generated flow.yaml, with the
-    parent's command-line overrides; the pack's flow.env defaults it
-    applies do not leak into the next sub-run."""
-    from .config import FlowConfig
-    from . import pipeline
-    ov = {k: v for k, v in parent.load_overrides.items()
-          if k not in ("partition_workdir", "directives", "run_sta",
-                       "run_vt_swap")}
+def _sub_options(parent, flow_yaml: Path) -> None:
+    """The parent's `options:` mapping into a generated flow.yaml."""
     # The parent flow.yaml's `options:` mapping reaches the sub-run through
     # its generated flow.yaml (the same source, "recipe"); the parent's
     # sections (shift_select:, ...) do not, as before.
@@ -538,7 +726,29 @@ def _sub_run(parent, flow_yaml: Path, out: Path):
         Path(flow_yaml).write_text(
             (head + "\n" if head.startswith("#") else "")
             + yaml.safe_dump(doc, sort_keys=False))
-    sub = FlowConfig.load(flow_yaml, out, root=parent.root, **ov)
+
+
+def _sub_config(parent, flow_yaml: Path, out: Path):
+    from .config import FlowConfig
+    ov = {k: v for k, v in parent.load_overrides.items()
+          if k not in ("partition_workdir", "directives", "run_sta",
+                       "run_vt_swap")}
+    saved = dict(os.environ)       # loading may apply the pack's env defaults
+    try:
+        return FlowConfig.load(flow_yaml, out, root=parent.root, **ov)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def _sub_run(parent, flow_yaml: Path, out: Path):
+    """The ordinary single-domain flow on a generated flow.yaml (the
+    parent's options written into it by _sub_options), with the parent's command-line
+    overrides; the pack's flow.env defaults it applies do not leak into the
+    next sub-run."""
+    from . import pipeline
+    _sub_options(parent, flow_yaml)      # idempotent: the same text again
+    sub = _sub_config(parent, flow_yaml, out)
     saved = dict(os.environ)
     try:
         pipeline.run(sub)
@@ -548,29 +758,35 @@ def _sub_run(parent, flow_yaml: Path, out: Path):
     return sub
 
 
-def _cells_outside(netlist: Path, libs, skip=()) -> Tuple[int, List[str]]:
-    """(cell instances, cell types not in `libs`) of a mapped netlist's
-    leaf instances (types defined as modules in it, and `skip`, the
-    black-boxed domain modules, are not cells)."""
+def _cells_outside(netlist: Path, libs, skip=(), black_boxes=()
+                   ) -> Tuple[int, List[str], Dict[str, int]]:
+    """(cell instances, cell types not in `libs`, {black box: instances})
+    of a mapped netlist's leaf instances (types defined as modules in it,
+    and `skip`, the black-boxed domain modules and units, are not cells;
+    `black_boxes`, the design's own external modules that no liberty of
+    the rail defines, such as memory macros, are counted apart)."""
     from .techpack import liberty_cells
     cells = liberty_cells(libs)
     text = netlist.read_text()
     mods = set(verilog_modules(text)) | set(skip)
-    n, unknown = 0, set()
+    n, unknown, boxes = 0, set(), {}
     for t in re.findall(r"^\s*(\w+)\s+(?:\\\S+|\w+)\s*\(", text, re.M):
         if t in ("module", "assign", "input", "output", "wire", "reg") \
                 or t in mods:
             continue
         if t in cells:
             n += 1
+        elif t in black_boxes:
+            boxes[t] = boxes.get(t, 0) + 1
         else:
             unknown.add(t)
-    return n, sorted(unknown)
+    return n, sorted(unknown), dict(sorted(boxes.items()))
 
 
-def _record(sub, rail_obj, extra: dict, skip=()) -> dict:
+def _record(sub, rail_obj, extra: dict, skip=(), black_boxes=()) -> dict:
     libs = [Path(p) for p in sub.design.synth_lib_tt]
-    n, outside = _cells_outside(sub.netlist, rail_obj.liberties, skip)
+    n, outside, boxes = _cells_outside(sub.netlist, rail_obj.liberties, skip,
+                                       black_boxes)
     return {
         **extra,
         "rail": sub.design.rail,
@@ -591,7 +807,134 @@ def _record(sub, rail_obj, extra: dict, skip=()) -> dict:
                              if sub.openroad_netlist.exists() else None),
         "cell_instances": n,
         "cells_not_in_rail_liberties": outside,
+        **({"black_boxes": boxes} if boxes else {}),
     }
+
+
+def _unit_extra(sets, config_path) -> Optional[dict]:
+    """A unit's settings for its generated flow.yaml: the ABC recipe as an
+    absolute path (relative to the flow.yaml that names it)."""
+    if not sets:
+        return None
+    out = dict(sets)
+    if "abc_script_file" in out:
+        p = Path(out["abc_script_file"])
+        if not p.is_absolute():
+            p = Path(config_path).resolve().parent / p
+        if not p.is_file():
+            raise PowerError(f"power.units: abc_script_file {p} not found")
+        out["abc_script_file"] = str(p)
+    return out
+
+
+@dataclass
+class Part:
+    kind: str                      # unit, domain, remainder
+    name: str
+    module: str
+    rail: str
+    dir: Path
+    flow_yaml: Path
+    core: Path
+
+
+_PART_KEY = ".power_part_key"
+_KEY_SCHEME = "v2:"
+_SYMREF = re.compile(r"@([A-Za-z_][A-Za-z0-9_$.]*)")
+_EXT_DECL = re.compile(r"^\s*hw\.module\.extern(?: private)? @([^\s(]+)\(")
+
+
+def canonical_core(text: str) -> str:
+    """A part's core MLIR with its private (non-extern) modules renamed in
+    order of definition (@__m0, @__m1, ...). The elaboration numbers a
+    parameterization globally (cip_fp_rnd_632), so an unrelated change
+    elsewhere in the design renames modules a part merely contains; this
+    form does not change with it, nor with external modules declared but
+    not instantiated (dropped). Its top (public) and its external modules
+    (black boxes, other units, cells) keep their names: its netlist
+    instantiates them by name."""
+    # external modules it does not instantiate (a public declaration survives
+    # symbol-dce): a black box added elsewhere in the design is not its input
+    refs: Dict[str, int] = {}
+    for m in _SYMREF.finditer(text):
+        refs[m.group(1)] = refs.get(m.group(1), 0) + 1
+    lines = [l for l in text.split("\n")
+             if not ((x := _EXT_DECL.match(l)) and refs.get(x.group(1), 0) <= 1)]
+    text = "\n".join(lines)
+    names = {}
+    for m in _MOD_HDR.finditer(text):
+        if not m.group("ext") and m.group("priv"):
+            names.setdefault(m.group("name"), f"__m{len(names)}")
+    if not names:
+        return text
+    return _SYMREF.sub(lambda m: "@" + names.get(m.group(1), m.group(1)), text)
+
+
+def _part_keys(core: Path, fy: Path) -> Tuple[str, str]:
+    """(the key, the earlier key scheme's): sha256 of the canonical core MLIR
+    and the flow.yaml; the earlier scheme hashed the core as written."""
+    raw, flow = core.read_bytes(), fy.read_bytes()
+    h = hashlib.sha256()
+    h.update(canonical_core(raw.decode()).encode())
+    h.update(flow)
+    old = hashlib.sha256()
+    old.update(raw)
+    old.update(flow)
+    return _KEY_SCHEME + h.hexdigest(), old.hexdigest()
+
+
+def _prepare_part(cfg, kind, name, module, rail, pdir: Path, cut_text: str,
+                  period, t, profile_path, note, extra=None) -> Part:
+    """A part's directory: its cut, extracted core MLIR and standalone
+    flow.yaml (re-runnable on its own: python -m circt_flow flow.yaml
+    <dir>), and its input key (canonical_core: renumbering elsewhere in the
+    design does not change it; a key of the earlier scheme for the same
+    inputs is accepted and rewritten). When the key changes, the part's
+    earlier netlists are moved aside (*.superseded), never reused for other
+    inputs."""
+    import shutil
+    pdir.mkdir(parents=True, exist_ok=True)
+    cut = pdir / f"{module}_cut.mlir"
+    cut.write_text(cut_text)
+    core = pdir / f"{module}_extracted.mlir"
+    _symbol_dce(cfg.circt_opt, cut, core)
+    fy = pdir / "flow.yaml"
+    _write_flow(fy, module, int(round(t["period_ps"])) if t else period, core,
+                profile_path, rail, note, t["target_ps"] if t else None, extra)
+    _sub_options(cfg, fy)
+    key, old_key = _part_keys(core, fy)
+    kf = pdir / _PART_KEY
+    stored = kf.read_text().strip() if kf.exists() else None
+    if stored not in (key, old_key):
+        # other inputs: the earlier netlists are not this part's any more;
+        # kept aside (.superseded), never reused
+        sub = _sub_config(cfg, fy, pdir)
+        moved = 0
+        for p in (sub.netlist, sub.openroad_netlist):
+            if p.exists():
+                p.replace(p.with_name(p.name + ".superseded"))
+                moved += 1
+        if moved:
+            print(f"[power] {kind} {name}: inputs changed; earlier netlists "
+                  f"kept as *.superseded")
+    if stored != key:
+        kf.write_text(key + "\n")
+    return Part(kind, name, module, rail, pdir, fy, core)
+
+
+def _run_part(cfg, part: Part):
+    """The part's sub-run, or its earlier result when its key still matches
+    and its netlists are there (from an earlier power run, or from running
+    its flow.yaml on its own, e.g. one cluster job per part)."""
+    sub = _sub_config(cfg, part.flow_yaml, part.dir)
+    done = sub.netlist.exists() and (sub.openroad_netlist.exists()
+                                     or not os.environ.get("SV2V"))
+    if done:
+        print(f"[power] {part.kind} {part.name}: reusing {sub.netlist}")
+        return sub
+    print(f"[power] {part.kind} {part.name}: synthesizing {part.module} on "
+          f"{part.rail} -> {part.dir}")
+    return _sub_run(cfg, part.flow_yaml, part.dir)
 
 
 def run(cfg, pnr: bool = False) -> Path:
@@ -609,6 +952,17 @@ def run(cfg, pnr: bool = False) -> Path:
     d = cfg.design
     top, out = d.top_module, cfg.out_dir
     prof = profile_mod.load(d.profile)
+    # what the intent step at the end needs from the config, checked before
+    # elaboration and the hours of synthesis (it runs when sv2v is available)
+    if not (d.power_options or {}).get("prepare_only") and (
+            os.environ.get("SV2V")
+            or stages._docker_image_present(cfg.sv2v_docker_image)):
+        from . import intent
+        try:
+            intent.check_clock_ports(d.effective_modes(), d.clock_port)
+        except intent.IntentError as e:
+            raise PowerError(f"power: {e}; the per-mode SDCs written at the "
+                             "end need it") from e
     domains = d.power
 
     # 1. The whole design, elaborated once.
@@ -622,6 +976,10 @@ def run(cfg, pnr: bool = False) -> Path:
     text = core.read_text()
     mods = parse_hierarchy(text)
     resolved = resolve(domains, mods, top)
+    # the design's own external modules (memory macros, IP stubs, cells the
+    # RTL instantiates): a cell of a rail's liberties is checked as a cell,
+    # anything else is a black box, counted per part rather than refused
+    externs = sorted(m for m, v in mods.items() if v.extern)
     for r in resolved:
         print(f"[power] domain {r.domain.name}: {', '.join(r.instances)} "
               f"({r.module}) on {r.domain.rail}")
@@ -639,64 +997,114 @@ def run(cfg, pnr: bool = False) -> Path:
         timing["remainder"] = domain_timing(cfg, text, top, "remainder",
                                             prof.default_rail, [])
 
-    # 2. Each domain on its own rail.
+    # 1b. Synthesis units (power.units): each module synthesized once, on
+    #     the rail of the domain it sits in, before what instantiates it; a
+    #     black box in every other cut.
+    opts = d.power_options or {}
+    units = plan_units(opts.get("units", []), mods, top, resolved,
+                       prof.default_rail)
+    unit_names = [u.module for u in units]
+
+    def cut_text(new_top: str, also: List[str] = ()) -> str:
+        inner = [m for m in reachable(mods, new_top)[1:] if m in unit_names]
+        return blackbox(make_top(text, mods, new_top),
+                        sorted(set(inner) | set(also)))
+
+    # 2. Every part prepared: the units, each domain on its own rail, and
+    #    the rest of the design on the default rail (domains and the units
+    #    outside them black-boxed; units inside a domain are gone with it).
+    parts: List[Part] = []
+    for u in units:
+        parts.append(_prepare_part(
+            cfg, "unit", u.module, u.module, u.rail,
+            (out / "units" / u.module).resolve(), cut_text(u.module), period,
+            timing.get(u.domain or "remainder"), profile_path,
+            f"synthesis unit {u.module} of {top}"
+            + (f" (domain {u.domain})" if u.domain else ""),
+            _unit_extra(opts.get("unit_settings", {}).get(u.module),
+                        cfg.config_path)))
+    for r in resolved:
+        parts.append(_prepare_part(
+            cfg, "domain", r.domain.name, r.module, r.domain.rail,
+            (out / "domains" / r.domain.name).resolve(), cut_text(r.module),
+            period, timing.get(r.domain.name), profile_path,
+            f"power domain {r.domain.name} of {top}"))
+    in_domains = {m for r in resolved for m in reachable(mods, r.module)}
+    parts.append(_prepare_part(
+        cfg, "remainder", "remainder", top, prof.default_rail,
+        (out / "remainder").resolve(),
+        blackbox(make_top(text, mods, top),
+                 sorted({r.module for r in resolved}
+                        | {m for m in reachable(mods, top)[1:]
+                           if m in unit_names and m not in in_domains})),
+        period, timing.get("remainder"), profile_path,
+        f"the rest of {top} (power domains black-boxed)",
+        _unit_extra(opts.get("remainder_settings"), cfg.config_path)))
+    if opts.get("prepare_only"):
+        pj = out / "power_parts.json"
+        pj.write_text(json.dumps([{
+            "kind": p.kind, "name": p.name, "module": p.module,
+            "rail": p.rail, "dir": str(p.dir),
+            "flow_yaml": str(p.flow_yaml)} for p in parts], indent=1) + "\n")
+        print(f"[power] prepare_only: {len(parts)} part(s), each runnable on "
+              f"its own (python -m circt_flow <dir>/flow.yaml <dir>); a later "
+              f"run reuses their results -> {pj}")
+        return pj
+
+    # 3. Each part synthesized (or reused).
+    subs = {(p.kind, p.name): _run_part(cfg, p) for p in parts}
+    unit_records, unit_netlists, unit_or = [], {}, {}
+    for u in units:
+        usub = subs[("unit", u.module)]
+        unit_records.append(_record(usub, prof.rails[u.rail], {
+            "domain": u.domain, "instances": u.instances,
+            "units_inside": u.inner}, skip=u.inner, black_boxes=externs))
+        unit_netlists[u.module] = usub.netlist.read_text()
+        unit_or[u.module] = usub.openroad_netlist
     records = []
     dom_netlists: Dict[str, str] = {}
+    dom_or = {}
     for r in resolved:
-        ddir = (out / "domains" / r.domain.name).resolve()
-        ddir.mkdir(parents=True, exist_ok=True)
-        cut = ddir / f"{r.module}_cut.mlir"
-        cut.write_text(make_top(text, mods, r.module))
-        dcore = ddir / f"{r.module}_extracted.mlir"
-        _symbol_dce(cfg.circt_opt, cut, dcore)
-        fy = ddir / "flow.yaml"
-        t = timing.get(r.domain.name)
-        _write_flow(fy, r.module,
-                    int(round(t["period_ps"])) if t else period, dcore,
-                    profile_path, r.domain.rail,
-                    f"power domain {r.domain.name} of {top}",
-                    t["target_ps"] if t else None)
-        print(f"[power] domain {r.domain.name}: synthesizing {r.module} on "
-              f"{r.domain.rail} -> {ddir}")
-        sub = _sub_run(cfg, fy, ddir)
+        sub = subs[("domain", r.domain.name)]
         if sub.design.rail != r.domain.rail:  # never: the flow.yaml names it
             raise PowerError(f"power: domain {r.domain.name} ran on "
                              f"{sub.design.rail}")
+        t = timing.get(r.domain.name)
         rec = _record(sub, prof.rails[r.domain.rail], {
-            "name": r.domain.name, "instances": r.instances})
+            "name": r.domain.name, "instances": r.instances},
+            skip=[m for m in reachable(mods, r.module)[1:]
+                  if m in unit_names], black_boxes=externs)
         if t:
             rec["mapping_target"] = t
         records.append(rec)
         dom_netlists[r.module] = sub.netlist.read_text()
-
-    # 3. The rest of the design on the default rail, domains black-boxed.
-    rdir = (out / "remainder").resolve()
-    rdir.mkdir(parents=True, exist_ok=True)
-    cut = rdir / f"{top}_cut.mlir"
-    cut.write_text(blackbox(make_top(text, mods, top),
-                            [r.module for r in resolved]))
-    rcore = rdir / f"{top}_extracted.mlir"
-    _symbol_dce(cfg.circt_opt, cut, rcore)
-    fy = rdir / "flow.yaml"
+        dom_or[r.module] = sub.openroad_netlist
+    rsub = subs[("remainder", "remainder")]
     t = timing.get("remainder")
-    _write_flow(fy, top, int(round(t["period_ps"])) if t else period, rcore,
-                profile_path, prof.default_rail,
-                f"the rest of {top} (power domains black-boxed)",
-                t["target_ps"] if t else None)
-    print(f"[power] remainder: synthesizing {top} on {prof.default_rail} "
-          f"-> {rdir}")
-    rsub = _sub_run(cfg, fy, rdir)
 
     # 4. Stitch.
     cfg.synth_dir.mkdir(parents=True, exist_ok=True)
-    netlist, insts = stitch(rsub.netlist.read_text(), top, dom_netlists)
+    netlist, insts = stitch(rsub.netlist.read_text(), top, dom_netlists,
+                            unit_netlists)
     cfg.netlist.write_text(netlist)
     print(f"[power] stitched hierarchical netlist -> {cfg.netlist}")
-    stages.opensta_compat_netlist(cfg)
+    # The OpenSTA-compatible netlist: stitched from each part's own (sv2v
+    # once per part, bounded by the largest part), else from the whole.
+    or_parts = [rsub.openroad_netlist, *dom_or.values(), *unit_or.values()]
+    if all(p.exists() for p in or_parts):
+        or_text, _ = stitch(rsub.openroad_netlist.read_text(), top,
+                            {m: p.read_text() for m, p in dom_or.items()},
+                            {m: p.read_text() for m, p in unit_or.items()})
+        cfg.openroad_netlist.write_text(or_text)
+        print(f"[power] OpenSTA-compatible netlist stitched from the parts' "
+              f"-> {cfg.openroad_netlist}")
+    else:
+        stages.opensta_compat_netlist(cfg)
 
     rec_rem = _record(rsub, prof.rails[prof.default_rail],
                       {"name": "remainder", "instances": []},
-                      skip=[r.module for r in resolved])
+                      skip=[r.module for r in resolved] + unit_names,
+                      black_boxes=externs)
     if t:
         rec_rem["mapping_target"] = t
     for rec in records:
@@ -725,11 +1133,14 @@ def run(cfg, pnr: bool = False) -> Path:
                              if cfg.openroad_netlist.exists() else None),
         "domains": records,
         "remainder": rec_rem,
+        **({"units": unit_records} if unit_records else {}),
     }
     js = out / "power_domains.json"
     js.write_text(json.dumps(summary, indent=2) + "\n")
     bad = [r["name"] for r in records + [rec_rem]
-           if r["cells_not_in_rail_liberties"]]
+           if r["cells_not_in_rail_liberties"]] + [
+        "unit " + r["module"] for r in unit_records
+        if r["cells_not_in_rail_liberties"]]
     if bad:
         raise PowerError(f"power: {', '.join(bad)} use cells that are not in "
                          f"their rail's liberties; see {js}")
@@ -738,10 +1149,11 @@ def run(cfg, pnr: bool = False) -> Path:
     # 5. Power intent: crossings, UPF, per-mode SDCs, and (opt-in) level
     #    shifters in the OpenSTA netlist. Needs that netlist (sv2v).
     from . import intent
-    opts = d.power_options or {}
     if cfg.openroad_netlist.exists():
         summary["intent"] = intent.run(
             cfg, prof, records,
+            black_boxes={m: p for m, p in extern_ports(text).items()
+                         if m in externs},
             insert=opts.get("insert_level_shifters", False),
             ground=opts.get("ground", "VSS"))
         js.write_text(json.dumps(summary, indent=2) + "\n")

@@ -161,3 +161,35 @@ def test_compressor_flatten_adds_counts():
     assert adds["zext_ok"] == [9] and adds["gate_inv"] == [8]
     assert sorted(adds["zext_wrap"]) == [8, 9] and sorted(adds["shared"]) == [8, 8]
     assert 8 in adds["wrap_inner"]
+
+
+WIDE = ["wide_chain", "wide_zext_ok", "wide_zext_wrap", "wrap255", "mul8"]
+
+
+@pytest.mark.parametrize("module", WIDE)
+def test_compressor_flatten_adds_wide_equivalent(tmp_path, module):
+    """flatten-adds beyond 256 bits, where its upper bounds were once a 256-bit word (an assertion on
+    a wider leaf; a wrapped sum that let a wrapping 255-bit inner add merge): SAT-proven (combinational)."""
+    r = _equiv(tmp_path, COMPRESSOR / "flatten_adds_wide.mlir", module,
+               [f"--map-compressor-cells=enable-compressor-cells=true liberty={COMPRESSOR}/adders.lib "
+                f"min-width=8 flatten-adds=true"], lib=COMPRESSOR / "adders.lib")
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_compressor_flatten_adds_wide_counts():
+    """One add is left where the wide inner add cannot wrap; both are left where it can, among them
+    the 255-bit one whose bound wrapped at 2^256 and read as safe."""
+    out = subprocess.run([ABC_OPT, "--map-compressor-cells=enable-compressor-cells=true "
+                          f"liberty={COMPRESSOR}/adders.lib min-width=8 flatten-adds=true",
+                          str(COMPRESSOR / "flatten_adds_wide.mlir")], check=True, capture_output=True, text=True)
+    adds = {}
+    mod = None
+    for line in out.stdout.splitlines():
+        m = re.match(r"\s*hw.module @(\w+)", line)
+        if m:
+            mod = m.group(1)
+        m = re.search(r"comb.add .* : i(\d+)$", line)
+        if m:
+            adds.setdefault(mod, []).append(int(m.group(1)))
+    assert adds["wide_chain"] == [300] and adds["wide_zext_ok"] == [301]
+    assert sorted(adds["wide_zext_wrap"]) == [300, 301] and sorted(adds["wrap255"]) == [255, 256]

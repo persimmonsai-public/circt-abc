@@ -25,8 +25,8 @@ default applied only where the environment left a variable unset): keeping
 that order is what keeps existing job scripts byte-identical.
 
 Deprecation: the legacy variables are accepted, with a warning, in the
-release that ships this module and in the next one, and refused from
-LEGACY_ENV_REMOVED_IN on (see tests/test_options.py, which fails once the
+release that ships this module and in the releases before
+LEGACY_ENV_REMOVED_IN, and refused from LEGACY_ENV_REMOVED_IN on (see tests/test_options.py, which fails once the
 repository's release number reaches it while the shim still exists).
 
 Not options (left as they are, listed by `python3 -m circt_flow options
@@ -47,15 +47,15 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
 # ---------------------------------------------------------------- schedule
 
 # The first public release with the registry is release 11. Legacy variables
-# are accepted with a warning in releases 11 and 12 and refused from release
-# 13 on.
+# are accepted with a warning in releases 11 to 13 and refused from release
+# 14 on (release 13 kept them one release longer than first planned).
 FIRST_RELEASE_WITH_REGISTRY = 11
-LEGACY_ENV_REMOVED_IN = 13
+LEGACY_ENV_REMOVED_IN = 14
 # The repository's current (last published) public release. The release
 # procedure bumps it with every public release (doc/options.md, "Release
 # procedure"); tests/test_options.py fails once it reaches
 # LEGACY_ENV_REMOVED_IN while any option still has a legacy variable.
-CURRENT_RELEASE = 11
+CURRENT_RELEASE = 13
 
 LEGACY_PREFIXES = ("CIRCT_FLOW_", "CIRCT_VT_")
 
@@ -1358,7 +1358,7 @@ def render_markdown() -> str:
              "## Deprecation", "",
              f"The legacy `CIRCT_FLOW_*` / `CIRCT_VT_*` variables are accepted, with one warning each "
              f"naming the replacing attribute, in release {FIRST_RELEASE_WITH_REGISTRY} (the release "
-             f"that ships this registry) and release {FIRST_RELEASE_WITH_REGISTRY + 1}; from release "
+             f"that ships this registry) through release {LEGACY_ENV_REMOVED_IN - 1}; from release "
              f"{LEGACY_ENV_REMOVED_IN} on they are refused (`options.LEGACY_ENV_REMOVED_IN`). "
              "`--strict` refuses them now, and refuses any unknown `CIRCT_FLOW_*` / `CIRCT_VT_*` name "
              "in the environment.", "",

@@ -901,6 +901,35 @@ def PruneUnusedResidualOutputs : Pass<"prune-unused-residual-outputs", "mlir::Mo
   let dependentDialects = ["hw::HWDialect"];
 }
 
+def LowerCombDivMod : Pass<"lower-comb-divmod", "hw::HWModuleOp"> {
+  let summary = "Rewrite comb.divu/modu/divs/mods into a restoring divider";
+  let description = [{
+    CombToSynth marks the four division ops illegal, so a division or
+    remainder by a non-constant value cannot be mapped. This rewrites each into
+    a restoring divider (one compare, subtract and mux per dividend bit);
+    signed forms divide the magnitudes and fix the signs (quotient negated when
+    the signs differ, remainder with the dividend's sign). Division by zero
+    gives quotient all ones and remainder the dividend.
+  }];
+  let constructor = "circt_abc::createLowerCombDivModPass()";
+  let dependentDialects = ["comb::CombDialect", "hw::HWDialect"];
+}
+
+def LowerScfIfToMux : Pass<"lower-scf-if-to-mux", "hw::HWModuleOp"> {
+  let summary = "Rewrite a side-effect-free scf.if into comb.mux";
+  let description = [{
+    The front end can leave an scf.if where a procedural if assigns a whole
+    value in both branches. hw-aggregate-to-comb cannot flatten a struct that
+    crosses its region boundary, and the ABC bridge then fails on it. When
+    both branches are straight-line and free of side effects, their operations
+    are hoisted and each result becomes a comb.mux (a struct or array result
+    muxed as an integer of its bit width between hw.bitcasts). Innermost
+    first; an scf.if with a side effect or a nested region is kept.
+  }];
+  let constructor = "circt_abc::createLowerScfIfToMuxPass()";
+  let dependentDialects = ["comb::CombDialect", "hw::HWDialect", "mlir::scf::SCFDialect"];
+}
+
 def LowerCarryInAdds : Pass<"lower-carry-in-adds", "hw::HWModuleOp"> {
   let summary = "Rewrite a + b + zext(c) into one wider two-operand add";
   let description = [{
