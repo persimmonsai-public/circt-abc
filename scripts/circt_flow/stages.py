@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from . import shiftselect
+from . import retime as _retime
 from .config import FlowConfig
 from .ladder import RungRejected
 
@@ -263,8 +264,7 @@ def structural_mapping(cfg: FlowConfig) -> Path:
         f"+ cse + outline-residual-logic -> {cfg.struct_mlir}"
     )
     with scoping.applying(_sc, cfg):
-      _run(
-        [
+      _cmd = [
             *_mapper_tool(cfg),
             # Small seq.firmem memories (llhd-mem2reg promotes depth-2/4 FIFO
             # data words into them) become per-word registers first: AIGER
@@ -499,6 +499,11 @@ def structural_mapping(cfg: FlowConfig) -> Path:
             # timing for area deliberately.
             *(["--dedup-registers=enable-register-dedup=true"]
               if S["syn.cleanup.dedup_registers"] else []),
+            # syn.retime.enable: move registers through bit-blasted logic
+            # (Leiserson-Saxe) on plain firregs, after clock gating and the
+            # register clean-ups and before flops are chosen (retime.py,
+            # RetimeRegistersPass.cpp). OFF by default.
+            *_retime.pass_args(cfg),
             f"--register-mapper=liberty={cfg.design.lib}"
             + _multibit_option(cfg),
             # Must sit between register-mapper and outline-residual-logic.
@@ -729,7 +734,9 @@ def structural_mapping(cfg: FlowConfig) -> Path:
             "-o",
             cfg.struct_mlir,
         ]
-      )
+      if S["syn.retime.enable"] and S["syn.retime.verify"]:
+          _retime.verify(cfg, _cmd, _run)
+      _run(_cmd)
     return cfg.struct_mlir
 
 

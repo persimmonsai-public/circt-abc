@@ -378,6 +378,62 @@ OPTIONS: Tuple[Option, ...] = (
     _flag("syn.cleanup.dedup_registers", _E + "DEDUP_REGISTERS",
           "dedup-registers", "enable-register-dedup",
           "merge register replicas (costs timing)"),
+    # ---------------- syn.retime: register retiming (retime.py)
+    _o("syn.retime.enable", "bool", False,
+       "move registers through bit-blasted logic to balance logic depth (Leiserson-Saxe), "
+       "before register-mapper; changes the netlist's registers",
+       binds=PassSwitch("retime-registers")),
+    _o("syn.retime.modules", "str", None,
+       "modules to retime, comma separated (default: the modules nothing instantiates); "
+       "each is flattened and bit-blasted first",
+       binds=PassOption("retime-registers", "modules")),
+    _o("syn.retime.mode", "str", "target",
+       "target: the clock period (falling back to the shortest when it cannot be met); "
+       "min_period: the shortest period whatever the clock",
+       choices=("target", "min_period"), binds=PassOption("retime-registers", "mode")),
+    _o("syn.retime.target_ps", "float", None,
+       "period to retime for (default design.clock_period_ps)", unit="ps",
+       range=(0, None), binds=PassOption("retime-registers", "target-ps")),
+    _o("syn.retime.node_delay_ps", "float", None,
+       "delay of one and-inverter level (default: the library's NAND2 at fanout 3 x retime.LEVEL_FACTOR)",
+       unit="ps", range=(0, None), binds=PassOption("retime-registers", "node-delay-ps")),
+    _o("syn.retime.resets", "str", "async",
+       "none: leave registers with an async reset in place; async: retime them too "
+       "(reset values of backward moves are justified, else forward moves only)",
+       choices=("none", "async"), binds=PassOption("retime-registers", "resets")),
+    _o("syn.retime.enables", "bool", True,
+       "recognise hold-mux enables (and folded sync resets) as register classes; off, "
+       "an enabled register's self-loop keeps it in place",
+       binds=PassOption("retime-registers", "enables")),
+    _o("syn.retime.datapath", "bool", True,
+       "lower arithmetic as compressor trees before bit-blasting",
+       binds=PassOption("retime-registers", "use-datapath")),
+    _o("syn.retime.max_reg_growth", "float", 0.0,
+       "largest register count of a class after retiming as a multiple of before "
+       "(0: no limit); a longer period is used to stay under it",
+       range=(0, None), binds=PassOption("retime-registers", "max-reg-growth")),
+    _o("syn.retime.dont_touch", "str", None,
+       "regex: registers whose (inlined) name matches never move",
+       binds=PassOption("retime-registers", "dont-touch")),
+    _o("syn.retime.verify", "bool", False,
+       "prove the retimed IR sequentially equivalent to the same IR inlined and "
+       "bit-blasted but not retimed (scripts/verify/seq_equiv.py with witness "
+       "ports; ABC bmc + k-induction, dprove, pdr) and fail the stage otherwise",
+       binds=StageParam("structural_mapping", "retime.verify")),
+    _o("syn.retime.verify_clock", "str", None,
+       "clock port for syn.retime.verify (default the design's clock_port, else clk)",
+       binds=StageParam("structural_mapping", "retime.verify")),
+    _o("syn.retime.verify_resets", "str", None,
+       "reset ports asserted in the first cycle of syn.retime.verify, NAME=ACTIVE, comma separated",
+       binds=StageParam("structural_mapping", "retime.verify")),
+    _o("syn.retime.verify_skip", "int", None,
+       "cycles syn.retime.verify does not compare (default 1 with a reset, else 0)",
+       range=(0, None), binds=StageParam("structural_mapping", "retime.verify")),
+    _o("syn.retime.verify_lowering", "bool", False,
+       "syn.retime.verify also proves the IR before retiming equivalent to its "
+       "inlined, bit-blasted form (the lowering, not the moves; arithmetic makes "
+       "this SAT-hard, e.g. multipliers against compressor trees)",
+       binds=StageParam("structural_mapping", "retime.verify")),
     _flag("syn.cleanup.narrow_ext_mul", _E + "NARROW_EXT_MUL",
           "narrow-extended-multiplies", "enable-narrow-extended-multiplies",
           "sign-extended multiply -> zero-extended multiply plus correction"),
@@ -865,6 +921,11 @@ _req("syn.abc.partition.map_once_min_instances syn.abc.partition.map_cache", ("s
 _req("syn.abc.partition.map_cache_verify", ("syn.abc.partition.map_once", True))
 _req("syn.abc.partition.isolate_each", ("_partitions", 2),
      ("syn.abc.partition.isolate_substr", "_dp"))
+
+_req("syn.retime.modules syn.retime.mode syn.retime.target_ps syn.retime.node_delay_ps "
+     "syn.retime.resets syn.retime.enables syn.retime.datapath syn.retime.max_reg_growth "
+     "syn.retime.dont_touch syn.retime.verify syn.retime.verify_clock syn.retime.verify_resets "
+     "syn.retime.verify_skip syn.retime.verify_lowering", ("syn.retime.enable", True))
 
 _REGISTRY: Optional[Dict[str, Option]] = None
 

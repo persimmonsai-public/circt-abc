@@ -186,6 +186,10 @@ createNarrowArrayRegistersPass();
 std::unique_ptr<mlir::OperationPass<circt::hw::HWModuleOp>>
 createDedupRegistersPass();
 
+/// See Passes.td's RetimeRegisters description.
+std::unique_ptr<mlir::OperationPass<mlir::ModuleOp>>
+createRetimeRegistersPass();
+
 /// See Passes.td's RemoveIdentityBuffers description.
 std::unique_ptr<mlir::OperationPass<mlir::ModuleOp>>
 createRemoveIdentityBuffersPass();
