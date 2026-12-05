@@ -197,3 +197,14 @@ def test_the_pass_runs_right_before_register_mapper_only_when_enabled(tmp_path):
         return [[a.replace(str(tmp_path / d), "D") for a in x if not a.startswith("--retime-registers")]
                 for x in cmds]
     assert norm(on, "on") == norm(off, "off")
+
+
+@pytest.mark.skipif(not OPT.exists(), reason="circt-abc-opt not built")
+@pytest.mark.parametrize("name", ["pipeline", "classes", "enable", "self_enable", "aggregates"])
+def test_the_pass_is_deterministic(name):
+    """Two runs give the same IR (map_cache keys on it; register order and
+    _rt<n> names once followed DenseMap pointer order)."""
+    src = ROOT / f"mapper/test/retime-registers/{name}.mlir"
+    outs = {subprocess.run([str(OPT), str(src), "--retime-registers=witness=true emit-init=true"],
+                           capture_output=True, text=True, check=True).stdout for _ in range(3)}
+    assert len(outs) == 1

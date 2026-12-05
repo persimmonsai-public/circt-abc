@@ -95,11 +95,34 @@ scripts/build-mapper.sh              # circt-abc-opt
 design equivalent to its RTL registers with a bounded sequential miter; every
 SUCCESS must be paired with a deliberately broken gate that FAILs.
 `scripts/design_level_cec.sh` compares two mapped netlists.
+`scripts/verify/seq_equiv.py` proves two designs sequentially equivalent
+without register correspondence (for retiming; `syn.retime.verify` runs it
+on every retimed module, with a control that must FAIL).
 
 ## Status
 
 Early. ibex runs end to end on ASAP7; CVA6 manifests and an ASAP7 baseline
 against ORFS's own synthesis are next.
+
+## Unreleased: register retiming
+
+Off by default; with `syn.retime.enable` off the stages build the commands
+of release 13 and give its netlist (ibex on ASAP7: the same netlist).
+
+* `syn.retime.enable: true` moves registers through the bit-blasted logic
+  right before `register-mapper` (`retime-registers`, Leiserson-Saxe),
+  so a block written as "logic, then N output registers" gets its
+  registers spread into the logic. Port latency is unchanged. Register
+  classes by clock, async reset and enable (hold muxes and folded sync
+  resets move as a group); reset and initial values of moved registers
+  are justified, else the class only moves forward. `syn.retime.mode`:
+  `target` (the clock period, through a per-level delay from the library)
+  or `min_period`. See [doc/retiming.md](doc/retiming.md).
+* `syn.retime.verify: true` proves each retimed module
+  (`scripts/verify/seq_equiv.py`: witness outputs make the property
+  k-inductive) and fails the stage otherwise.
+* Results on circt-abc-ip-lib's pipelined blocks, ASAP7 and GT3, every
+  retimed run proved: RESULTS_PLACEHOLDER
 
 ## Changes in this release
 

@@ -1460,16 +1460,18 @@ void RetimeRegistersPass::retimeModule(hw::HWModuleOp mod,
     DenseMap<Value, SmallVector<Value>> chains; // stem -> taps (depth 1..)
     DenseMap<Value, int> stemFrom;
     DenseMap<Value, int> stemDepth;
+    SmallVector<Value> stemOrder; // first appearance: a deterministic order
     for (auto &e : g.edges) {
       stemFrom[e.stem] = e.from;
-      int &d = stemDepth[e.stem];
-      d = std::max(d, s.wr(e));
+      auto [it, fresh] = stemDepth.try_emplace(e.stem, 0);
+      if (fresh)
+        stemOrder.push_back(e.stem);
+      it->second = std::max(it->second, s.wr(e));
     }
     bool unknownReset = false;
     int newCount = 0;
-    for (auto &kv : stemDepth) {
-      Value stem = kv.first;
-      int depthMax = kv.second;
+    for (Value stem : stemOrder) {
+      int depthMax = stemDepth[stem];
       int from = stemFrom[stem];
       auto &taps = chains[stem];
       Value prev = stem;
