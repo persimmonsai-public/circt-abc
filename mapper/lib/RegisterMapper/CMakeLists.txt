@@ -29,6 +29,7 @@ add_mlir_library(CirctAbcRegisterMapper
   MLIRSupport
   MLIRTransformUtils
   CIRCTHW
+  CIRCTHWTransforms
   CIRCTComb
   CIRCTSeq
   CirctAbcStructuralMapper

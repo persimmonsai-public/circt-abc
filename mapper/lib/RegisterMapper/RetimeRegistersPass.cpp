@@ -82,6 +82,7 @@
 #include "circt/Dialect/HW/HWOps.h"
 #include "circt/Dialect/HW/InnerSymbolNamespace.h"
 #include "circt/Dialect/Seq/SeqOps.h"
+#include "circt/Dialect/HW/HWPasses.h"
 #include "circt/Dialect/Synth/SynthDialect.h"
 #include "circt/Dialect/Synth/SynthOps.h"
 #include "circt/Dialect/Synth/Transforms/SynthPasses.h"
@@ -329,7 +330,8 @@ struct RetimeRegistersPass
       llvm::cl::init(false)};
   Option<bool> witness{
       *this, "witness",
-      llvm::cl::desc("Equivalence-check aid: add an output port "
+      llvm::cl::desc("Equivalence-check aid: aggregate ports become "
+                     "integers, and an output port "
                      "rtw_<register> per movable register. mode=none: the "
                      "register itself; retimed: logic over the retimed state "
                      "that equals it (where one exists). A checker proving "
@@ -376,6 +378,8 @@ struct RetimeRegistersPass
   LogicalResult bitBlast(hw::HWModuleOp mod);
   void retimeModule(hw::HWModuleOp mod, llvm::json::Array &classes);
   void restoreEnables(hw::HWModuleOp mod);
+  LogicalResult processModule(hw::HWModuleOp m, SymbolTable &symtab,
+                              bool instantiated, llvm::json::Array &classes);
 
   bool isMovable(seq::FirRegOp reg, llvm::Regex *dt) {
     if (!reg.getResult().getType().isInteger(1))
@@ -669,8 +673,96 @@ static void splitBitwise(hw::HWModuleOp mod) {
   }
 }
 
+/// Aggregate constants (an array of structs, which hw-aggregate-to-comb
+/// does not take) read through a bitcast to an integer become that integer
+/// constant. (A bitcast of an integer constant would fold right back.)
+static void flattenAggregateConstants(hw::HWModuleOp mod) {
+  for (auto c : llvm::make_early_inc_range(
+           mod.getBodyBlock()->getOps<hw::AggregateConstantOp>())) {
+    APInt bits;
+    if (failed(hw::aggregateAttrToAPInt(c.getType(), c.getFieldsAttr(), bits)))
+      continue;
+    for (Operation *user : llvm::make_early_inc_range(c->getUsers())) {
+      auto cast = dyn_cast<hw::BitcastOp>(user);
+      if (!cast || !isa<IntegerType>(cast.getType()))
+        continue;
+      OpBuilder b(cast);
+      cast.getResult().replaceAllUsesWith(
+          hw::ConstantOp::create(b, cast.getLoc(), bits));
+      cast.erase();
+    }
+    if (c->use_empty()) {
+      c.erase();
+      continue;
+    }
+    // Anything else (an aggregate output port): an integer constant cast
+    // to the type, which hw-aggregate-to-comb leaves alone.
+    OpBuilder b(c);
+    Value k = hw::ConstantOp::create(b, c.getLoc(), bits);
+    c.getResult().replaceAllUsesWith(
+        hw::BitcastOp::create(b, c.getLoc(), c.getType(), k));
+    c.erase();
+  }
+}
+
+/// A register of an aggregate type becomes a register of the integer of the
+/// same width, cast at both ends, so the bit splitting and the retimer see
+/// it (its reset value, an aggregate constant, flattened the same way).
+static void integerizeRegisters(hw::HWModuleOp mod) {
+  for (auto reg : llvm::make_early_inc_range(
+           mod.getBodyBlock()->getOps<seq::FirRegOp>())) {
+    Type ty = reg.getResult().getType();
+    if (isa<IntegerType>(ty) || !isa<hw::ArrayType, hw::StructType>(ty) ||
+        reg.getInnerSymAttr() || reg.getPresetAttr())
+      continue;
+    int64_t w = hw::getBitWidth(ty);
+    if (w <= 0)
+      continue;
+    OpBuilder b(reg);
+    Location loc = reg.getLoc();
+    Type ity = b.getIntegerType(w);
+    Value next = hw::BitcastOp::create(b, loc, ity, reg.getNext());
+    seq::FirRegOp nr;
+    if (reg.hasReset()) {
+      Value rv = reg.getResetValue();
+      APInt bits;
+      if (auto ac = rv.getDefiningOp<hw::AggregateConstantOp>()) {
+        if (failed(hw::aggregateAttrToAPInt(ty, ac.getFieldsAttr(), bits)))
+          continue;
+        rv = hw::ConstantOp::create(b, loc, bits);
+      } else {
+        rv = hw::BitcastOp::create(b, loc, ity, rv);
+      }
+      nr = seq::FirRegOp::create(b, loc, next, reg.getClk(), reg.getNameAttr(),
+                                 reg.getReset(), rv, hw::InnerSymAttr(),
+                                 reg.getIsAsync());
+    } else {
+      nr = seq::FirRegOp::create(b, loc, next, reg.getClk(), reg.getNameAttr());
+    }
+    reg.getResult().replaceAllUsesWith(
+        hw::BitcastOp::create(b, loc, ty, nr.getResult()));
+    reg.erase();
+  }
+}
+
+/// Case and wildcard (in)equality are plain (in)equality on two-state
+/// logic; comb-to-synth takes only the latter.
+static void twoStateCompares(hw::HWModuleOp mod) {
+  mod.walk([&](comb::ICmpOp op) {
+    using P = comb::ICmpPredicate;
+    P p = op.getPredicate();
+    if (p == P::ceq || p == P::weq)
+      op.setPredicate(P::eq);
+    else if (p == P::cne || p == P::wne)
+      op.setPredicate(P::ne);
+  });
+}
+
 LogicalResult RetimeRegistersPass::bitBlast(hw::HWModuleOp mod) {
+  twoStateCompares(mod);
   OpPassManager pm(hw::HWModuleOp::getOperationName());
+  pm.addPass(circt::hw::createHWAggregateToComb());
+  pm.addPass(createCanonicalizerPass());
   if (useDatapath) {
     pm.addPass(circt::createConvertCombToDatapath());
     circt::ConvertDatapathToCombOptions dpOpts;
@@ -680,10 +772,17 @@ LogicalResult RetimeRegistersPass::bitBlast(hw::HWModuleOp mod) {
     pm.addPass(createCSEPass());
     pm.addPass(createCanonicalizerPass());
   }
-  pm.addPass(circt::createConvertCombToSynth());
-  pm.addPass(createCSEPass());
-  pm.addPass(createCanonicalizerPass());
   if (failed(runPipeline(pm, mod)))
+    return failure();
+  // comb-to-synth refuses aggregate constants; the canonicalizer would
+  // fold the casts made here back into them, so none runs in between.
+  flattenAggregateConstants(mod);
+  OpPassManager pm1(hw::HWModuleOp::getOperationName());
+  pm1.addPass(circt::hw::createHWAggregateToComb()); // the canonicalizer's
+  pm1.addPass(circt::createConvertCombToSynth());    // new array_creates
+  pm1.addPass(createCSEPass());
+  pm1.addPass(createCanonicalizerPass());
+  if (failed(runPipeline(pm1, mod)))
     return failure();
   splitBitwise(mod);
   OpPassManager pm2(hw::HWModuleOp::getOperationName());
@@ -1509,6 +1608,84 @@ void RetimeRegistersPass::retimeModule(hw::HWModuleOp mod,
 // Driver
 //===----------------------------------------------------------------------===//
 
+/// Witness mode only (an equivalence-check copy): every aggregate port
+/// becomes the integer of the same width, so the exported Verilog has
+/// plain vectors (Yosys does not read packed structs). GOLD and GATE are
+/// both made with witness=true, so both change the same way.
+static void integerizePorts(hw::HWModuleOp mod) {
+  auto mt = mod.getHWModuleType();
+  SmallVector<hw::ModulePort> ports(mt.getPorts().begin(), mt.getPorts().end());
+  OpBuilder b(mod.getContext());
+  Block *body = mod.getBodyBlock();
+  auto term = cast<hw::OutputOp>(body->getTerminator());
+  unsigned in = 0, out = 0;
+  bool changed = false;
+  for (auto &p : ports) {
+    bool isIn = p.dir != hw::ModulePort::Output;
+    unsigned idx = isIn ? in++ : out++;
+    if (isa<IntegerType>(p.type) || !isa<hw::ArrayType, hw::StructType>(p.type))
+      continue;
+    int64_t w = hw::getBitWidth(p.type);
+    if (w <= 0)
+      continue;
+    Type ity = b.getIntegerType(w);
+    if (isIn) {
+      BlockArgument arg = body->getArgument(idx);
+      b.setInsertionPointToStart(body);
+      auto cast = hw::BitcastOp::create(b, mod.getLoc(), p.type, arg);
+      arg.replaceAllUsesExcept(cast, cast);
+      arg.setType(ity);
+    } else {
+      b.setInsertionPoint(term);
+      term.setOperand(idx, hw::BitcastOp::create(b, mod.getLoc(), ity,
+                                                 term.getOperand(idx)));
+    }
+    p.type = ity;
+    changed = true;
+  }
+  if (changed)
+    mod.setHWModuleType(hw::ModuleType::get(mod.getContext(), ports));
+}
+
+LogicalResult RetimeRegistersPass::processModule(hw::HWModuleOp m,
+                                                 SymbolTable &symtab,
+                                                 bool instantiated,
+                                                 llvm::json::Array &classes) {
+  if (inlineChildren)
+    inlineInstances(m, symtab);
+  if (witness)
+    integerizePorts(m);
+  {
+    // Simplify the inlined constants first (rst_n/en tied off).
+    OpPassManager pre(hw::HWModuleOp::getOperationName());
+    pre.addPass(createCanonicalizerPass());
+    pre.addPass(createCSEPass());
+    if (failed(runPipeline(pre, m)))
+      return failure();
+  }
+  integerizeRegisters(m);
+  {
+    OpPassManager pm(hw::HWModuleOp::getOperationName());
+    pm.addPass(createCanonicalizerPass());
+    if (failed(runPipeline(pm, m)))
+      return failure();
+  }
+  enCount = 0;
+  if (recognizeEnables && !instantiated)
+    extractEnables(m);
+  splitRegisters(m);
+  if (failed(bitBlast(m)))
+    return m.emitError("retime-registers: bit-blasting failed");
+  witnessNames.clear();
+  retimeModule(m, classes);
+  restoreEnables(m);
+  OpPassManager post(hw::HWModuleOp::getOperationName());
+  post.addPass(circt::createConvertSynthToComb());
+  post.addPass(createCanonicalizerPass());
+  post.addPass(createCSEPass());
+  return runPipeline(post, m);
+}
+
 void RetimeRegistersPass::runOnOperation() {
   ModuleOp top = getOperation();
   SymbolTable symtab(top);
@@ -1536,14 +1713,56 @@ void RetimeRegistersPass::runOnOperation() {
   }
 
   DenseSet<Operation *> hadInstances;
+  top.walk([&](hw::InstanceOp inst) {
+    if (auto *callee = symtab.lookup(inst.getModuleNameAttr().getAttr()))
+      hadInstances.insert(callee);
+  });
+  for (auto m : scope)
+    if (witness && hadInstances.count(m)) {
+      m.emitError("retime-registers: witness needs an uninstantiated module");
+      return signalPassFailure();
+    }
+
+  // One module at a time, all or nothing: a module the pass cannot handle
+  // (an aggregate the bit-blaster refuses, ...) is put back as it was and
+  // reported as skipped, and the flow goes on.
+  for (auto m : llvm::make_early_inc_range(scope)) {
+    llvm::json::Object entry;
+    entry["module"] = m.getModuleName().str();
+    auto *snapshot = m->clone();
+    std::string why;
+    llvm::json::Array classes;
+    LogicalResult ok = success();
+    {
+      ScopedDiagnosticHandler diag(&getContext(), [&](Diagnostic &d) {
+        if (d.getSeverity() == DiagnosticSeverity::Error && why.empty())
+          why = d.str();
+        return success();
+      });
+      ok = processModule(m, symtab, hadInstances.count(m), classes);
+    }
+    if (failed(ok)) {
+      if (why.empty())
+        why = "failed";
+      Block::iterator pos(m.getOperation());
+      ++pos;
+      m.getBodyBlock()->dropAllDefinedValueUses();
+      symtab.erase(m);
+      symtab.insert(snapshot, pos);
+      if (why.size() > 200)
+        why = why.substr(0, 200) + "...";
+      entry["status"] = "skipped: " + why;
+      entry["classes"] = llvm::json::Array();
+    } else {
+      snapshot->destroy();
+      entry["classes"] = std::move(classes);
+    }
+    entry["node_delay_ps"] = nodeDelayPs.getValue();
+    report.push_back(std::move(entry));
+  }
+
+  // Erase private modules nothing instantiates any more.
   if (inlineChildren) {
-    top.walk([&](hw::InstanceOp inst) {
-      if (auto *callee = symtab.lookup(inst.getModuleNameAttr().getAttr()))
-        hadInstances.insert(callee);
-    });
-    for (auto m : scope)
-      inlineInstances(m, symtab);
-    // Erase private modules nothing instantiates any more.
     bool erased = true;
     while (erased) {
       erased = false;
@@ -1553,7 +1772,7 @@ void RetimeRegistersPass::runOnOperation() {
       });
       for (auto m : llvm::make_early_inc_range(top.getOps<hw::HWModuleOp>()))
         if (m.isPrivate() && hadInstances.count(m) &&
-            !used.count(m.getModuleNameAttr()) && !llvm::is_contained(scope, m)) {
+            !used.count(m.getModuleNameAttr())) {
           m.getBodyBlock()->dropAllDefinedValueUses();
           symtab.erase(m);
           erased = true;
@@ -1561,50 +1780,12 @@ void RetimeRegistersPass::runOnOperation() {
     }
   }
 
-  for (auto m : scope) {
-    llvm::json::Object entry;
-    entry["module"] = m.getModuleName().str();
-    {
-      // Simplify the inlined constants first (rst_n/en tied off).
-      OpPassManager pre(hw::HWModuleOp::getOperationName());
-      pre.addPass(createCanonicalizerPass());
-      pre.addPass(createCSEPass());
-      if (failed(runPipeline(pre, m)))
-        return signalPassFailure();
-    }
-    enCount = 0;
-    if (recognizeEnables && !hadInstances.count(m))
-      extractEnables(m);
-    splitRegisters(m);
-    if (failed(bitBlast(m))) {
-      m.emitError("retime-registers: bit-blasting failed");
-      return signalPassFailure();
-    }
-    llvm::json::Array classes;
-    witnessNames.clear();
-    if (witness && hadInstances.count(m)) {
-      m.emitError("retime-registers: witness needs an uninstantiated module");
-      return signalPassFailure();
-    }
-    retimeModule(m, classes);
-    restoreEnables(m);
-    {
-      OpPassManager post(hw::HWModuleOp::getOperationName());
-      post.addPass(circt::createConvertSynthToComb());
-      post.addPass(createCanonicalizerPass());
-      post.addPass(createCSEPass());
-      if (failed(runPipeline(post, m)))
-        return signalPassFailure();
-    }
-    entry["classes"] = std::move(classes);
-    entry["node_delay_ps"] = nodeDelayPs.getValue();
-    report.push_back(std::move(entry));
-  }
-
   // Summary on stderr, like the other passes.
   for (auto &e : report) {
     auto *o = e.getAsObject();
     llvm::errs() << "[retime-registers] " << *o->getString("module");
+    if (auto st = o->getString("status"))
+      llvm::errs() << " | " << *st;
     for (auto &c : *o->getArray("classes")) {
       auto *co = c.getAsObject();
       llvm::errs() << " | " << *co->getString("status") << " regs "
