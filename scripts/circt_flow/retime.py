@@ -29,10 +29,12 @@ from . import modes
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# OpenSTA logic delay of a mapped, unretimed DW02_mult_3_stage 16x16
-# (min period - flop overhead) over (AIG levels x NAND2 delay at fanout 3):
-# 1.23 on ASAP7, 1.32 on GT3; see doc/retiming.md, "Delay calibration".
-LEVEL_FACTOR = 1.27
+# OpenSTA logic delay of mapped RETIMED blocks (min period - flop overhead,
+# I/O delays = flop clock-to-Q / setup) over (AIG levels after retiming x
+# NAND2 delay at fanout 3), the ip-lib's pipelined blocks: median 1.27 on
+# ASAP7, 1.53 on GT3 (unretimed blocks: 0.95 / 1.05); see doc/retiming.md,
+# "Delay calibration".
+LEVEL_FACTOR = 1.4
 
 def _norm(fn: str) -> str:
     """A liberty function without blanks, redundant parentheses around a

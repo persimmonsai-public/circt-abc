@@ -122,7 +122,12 @@ of release 13 and give its netlist (ibex on ASAP7: the same netlist).
   (`scripts/verify/seq_equiv.py`: witness outputs make the property
   k-inductive) and fails the stage otherwise.
 * Results on circt-abc-ip-lib's pipelined blocks, ASAP7 and GT3, every
-  retimed run proved: RESULTS_PLACEHOLDER
+  retimed run proved (90 of 90): where registers moved (36 blocks per
+  library), min period (OpenSTA) improves 1.69x on ASAP7 (geomean,
+  0.99-2.98x) and 1.56x on GT3 (0.98-3.10x), with about 3x the flops.
+  Through ORFS on ASAP7, DW02_mult_3_stage 16x16 at 500 ps goes from
+  -214 ps to -6 ps setup slack. Details in circt-abc-ip-lib's
+  doc/retiming.md.
 
 ## Changes in this release
 

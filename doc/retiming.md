@@ -27,11 +27,13 @@ default: the modules nothing instantiates), it does the following:
 1. **Inline** the module's child instances, then canonicalize and CSE.
 2. **Enables.** A register whose next state is `H ? q : D` (a hold mux, or
    register-legalize's folded sync reset `mux(rst, 0, mux(en, d, q))`) gets
-   its hold condition taken off: it becomes a register on a marked
-   `seq.clock_gate(clk, !H)` with `D` as its input. Registers that share
-   that clock form one class, so they move together and keep holding
-   together. Afterwards the hold muxes come back on the original clock, and
-   no clock gate is left.
+   its hold condition taken off: the condition `!H` goes out on a temporary
+   output port `__rt_en<i>`, and the register keeps `D` as its input and
+   the attribute `circt_abc.retime_enable = i`. Registers with the same
+   clock, async reset and enable form one class, so they move together and
+   keep holding together. Afterwards the hold muxes come back and the
+   temporary ports go away. (An enable may depend on the registers it
+   enables; a clock gate would make that a loop through the clock pin.)
 3. **Split** registers into single-bit `<name>_bit<i>` registers.
 4. **Bit-blast** the logic with the same lowering abc-bridge uses:
    comb-to-datapath / datapath-to-comb compressor trees (`use-datapath`),
@@ -39,6 +41,14 @@ default: the modules nothing instantiates), it does the following:
 5. **Retime** each class in turn, largest first, with the other classes and
    the ports fixed (see below).
 6. Put the hold muxes back, convert synth to comb, canonicalize and CSE.
+
+Before step 3 the pass also makes the IR bit-blastable: struct- and
+array-typed registers become integers, aggregate constants are flattened,
+`ceq`/`weq` compares become `eq`, and every multi-bit bitwise op is split
+per bit (otherwise word-to-bits can see a false word-level loop). A module
+the pass cannot handle is restored to its state before the pass and
+reported as `skipped: <reason>`; the flow goes on. ibex on ASAP7 goes
+through: about 40 classes, mostly unchanged ("no shorter period").
 
 ## Algorithm
 
@@ -75,8 +85,10 @@ every original register's next state equals its reset value. The search
 tries 64 random lanes at several densities. The new registers' values are
 then computed by ternary simulation from that history. If a class with a
 reset has no such history (for example, one signal feeding registers that
-reset to 1 and to 0), the class only moves forward. The report says
-`reset values not justified` in that case.
+reset to 1 and to 0), the class only moves forward. The search holds
+registers outside the class at their own initial values first, then at
+random values. A class that cannot be justified only moves forward, with
+or without a reset. The report says `initial values not justified` then.
 
 Registers with a sync reset are handled through the enable mechanism
 (`rst | en`). Registers with an async reset are retimed with
@@ -109,17 +121,23 @@ clock-to-Q plus setup. This is the same figure the ABC mapping target uses.
 
 ### Delay calibration
 
-`LEVEL_FACTOR` is the OpenSTA logic delay of the mapped, unretimed
-DW02_mult_3_stage 16x16 (min period minus flop overhead), divided by its AIG
-depth (42 levels) times the NAND2 delay.
+`LEVEL_FACTOR` comes from circt-abc-ip-lib's pipelined blocks (`retime_sweep.py`,
+36 retimed blocks per library). For each block it is the OpenSTA logic delay
+(min period minus flop overhead, I/O delays at the library flop's clock-to-Q
+and setup) divided by the AIG levels times the NAND2 delay.
 
-| library | NAND2 (fo3) | flop overhead | min period | logic delay | ps / level | factor |
-|---|---|---|---|---|---|---|
-| ASAP7 | NAND2x1 16.1 ps | 90.7 ps | 922 ps | 832 ps | 19.8 | 1.23 |
-| GT3 | nand2_x2 12.3 ps | 96.7 ps | 776 ps | 679 ps | 16.2 | 1.32 |
+| library | NAND2 (fo3) | flop overhead | factor, retimed (median, quartiles) | factor, unretimed |
+|---|---|---|---|---|
+| ASAP7 | NAND2x1 16.1 ps | 90.7 ps | 1.27 (1.13 – 1.44) | 0.95 |
+| GT3 | nand2_x2 12.3 ps | 96.7 ps | 1.53 (1.24 – 1.82) | 1.05 |
 
-`LEVEL_FACTOR = 1.27` is the mean. It moves only `mode=target`'s target in
-levels. `min_period` does not use it.
+A retimed block costs more per level: the new flops add fanout, and ABC
+optimizes each cone between registers on its own. `mode=target` predicts a
+retimed block, so `LEVEL_FACTOR = 1.4`, between the two medians. The spread
+is large. To meet a period, time the result and retime again for a tighter
+target. circt-abc-ip-lib's `flow/retime_target.py` does that with OpenSTA
+(target -= miss). On ASAP7, the 16x16 DW02_mult_3_stage at 500 ps met the
+period on the third run.
 
 ## Verification
 
@@ -174,6 +192,18 @@ with clock gating off (`syn.clock_gating.enable: false`).
 
 ## Results
 
-See circt-abc-ip-lib `results-retime/summary.md`. The corpus is the
-pipelined blocks on ASAP7 and GT3. Each block is synthesized with retiming
-off and on, timed with OpenSTA, and every "on" run is proved.
+circt-abc-ip-lib `doc/retiming.md` (data in `results-retime/`): the
+pipelined blocks on ASAP7 and GT3, each synthesized with retiming off and
+with `mode=min_period`, timed with OpenSTA (I/O delays at the flop's
+clock-to-Q and setup), every retimed run proved with its control failing.
+
+| | runs | proved | retimed | min-period speed-up (geomean, range) | flops |
+|---|---|---|---|---|---|
+| ASAP7 | 45 | 45 | 36 | 1.69x (0.99 - 2.98) | ~3x |
+| GT3 | 45 | 45 | 36 | 1.56x (0.98 - 3.10) | ~3x |
+
+Yosys + ABC's own retiming (`abc -dff`, which runs `dretime; retime -o`)
+moves no flop on the same blocks. Through ORFS place and route on ASAP7,
+DW02_mult_3_stage 16x16 at 500 ps: setup WNS -214 ps (default flow) and
+-6 ps (retimed for 500 ps with STA feedback), cell area 319 and 249, both
+DRC-clean.
