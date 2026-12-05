@@ -353,6 +353,7 @@ struct RetimeRegistersPass
 
   llvm::json::Array report;
   llvm::StringSet<> witnessNames;
+  unsigned enBase = 0, enCount = 0; // extractEnables' temporary outputs
 
   /// A unique port name for register `reg`'s witness.
   StringAttr witnessName(seq::FirRegOp reg) {
@@ -503,6 +504,9 @@ static std::optional<HoldForm> decompose(Value x, Value q, OpBuilder &b,
 }
 
 void RetimeRegistersPass::extractEnables(hw::HWModuleOp mod) {
+  SmallVector<std::pair<StringAttr, Value>> anchors;
+  enBase = mod.getNumOutputPorts();
+  enCount = 0;
   for (auto reg : llvm::make_early_inc_range(
            mod.getBodyBlock()->getOps<seq::FirRegOp>())) {
     if (reg.getInnerSymAttr() || !isa<IntegerType>(reg.getResult().getType()))
@@ -534,28 +538,41 @@ void RetimeRegistersPass::extractEnables(hw::HWModuleOp mod) {
       continue;
     Value one = hw::ConstantOp::create(b, reg.getLoc(), b.getI1Type(), 1);
     Value en = comb::XorOp::create(b, reg.getLoc(), form->h, one);
-    auto gate = seq::ClockGateOp::create(b, reg.getLoc(), reg.getClk(), en);
-    gate->setAttr(kEnableMarker, b.getUnitAttr());
-    reg.getClkMutable().assign(gate);
+    reg->setAttr(kEnableMarker, b.getI32IntegerAttr(anchors.size()));
+    anchors.push_back({b.getStringAttr("__rt_en" + Twine(anchors.size())), en});
     reg.getNextMutable().assign(form->d);
   }
+  // The enables live on as temporary outputs: they survive bit-blasting
+  // (and CSE merges equal ones), and their cones are fixed sinks for the
+  // retimer. A marker clock gate would close a loop through the clock pin
+  // wherever an enable reads the registers it gates.
+  enBase = mod.getNumOutputPorts();
+  enCount = anchors.size();
+  if (!anchors.empty())
+    mod.appendOutputs(anchors);
 }
 
 void RetimeRegistersPass::restoreEnables(hw::HWModuleOp mod) {
+  if (!enCount)
+    return;
+  auto term = cast<hw::OutputOp>(mod.getBodyBlock()->getTerminator());
   for (auto reg : mod.getBodyBlock()->getOps<seq::FirRegOp>()) {
-    auto gate = reg.getClk().getDefiningOp<seq::ClockGateOp>();
-    if (!gate || !gate->hasAttr(kEnableMarker))
+    auto idx = reg->getAttrOfType<IntegerAttr>(kEnableMarker);
+    if (!idx)
       continue;
     OpBuilder b(reg);
-    Value next = comb::MuxOp::create(b, reg.getLoc(), gate.getEnable(),
-                                     reg.getNext(), reg.getResult());
+    Value en = term.getOperand(enBase + idx.getInt());
+    Value next = comb::MuxOp::create(b, reg.getLoc(), en, reg.getNext(),
+                                     reg.getResult());
     reg.getNextMutable().assign(next);
-    reg.getClkMutable().assign(gate.getInput());
+    reg->removeAttr(kEnableMarker);
   }
-  for (auto gate : llvm::make_early_inc_range(
-           mod.getBodyBlock()->getOps<seq::ClockGateOp>()))
-    if (gate->hasAttr(kEnableMarker) && gate->use_empty())
-      gate.erase();
+  SmallVector<unsigned> idxs;
+  for (unsigned i = 0; i < enCount; ++i)
+    idxs.push_back(enBase + i);
+  term->eraseOperands(enBase, enCount);
+  mod.erasePorts({}, idxs);
+  enCount = 0;
 }
 
 //===----------------------------------------------------------------------===//
@@ -601,6 +618,8 @@ void RetimeRegistersPass::splitRegisters(hw::HWModuleOp mod) {
         bit = seq::FirRegOp::create(b, loc, nextBit, reg.getClk(), name,
                                     hw::InnerSymAttr(), presetBit);
       }
+      if (Attribute en = reg->getAttr(kEnableMarker))
+        bit->setAttr(kEnableMarker, en);
       bits.push_back(bit);
     }
     SmallVector<Value> msbFirst;
@@ -609,6 +628,44 @@ void RetimeRegistersPass::splitRegisters(hw::HWModuleOp mod) {
     Value cat = comb::ConcatOp::create(b, loc, msbFirst);
     reg.getResult().replaceAllUsesWith(cat);
     reg.erase();
+  }
+}
+
+/// Split every multi-bit bitwise op (and-inverter, xor-inverter, comb
+/// and/or/xor, mux) into one op per bit over extracts of its operands, with
+/// a concat of the bits in its place. LowerWordToBits sorts whole word ops
+/// and refuses a word that reaches itself through extracts and concats (a
+/// prefix adder's lowering does that), although the bits do not.
+static void splitBitwise(hw::HWModuleOp mod) {
+  SmallVector<Operation *> work;
+  for (Operation &op : mod.getBodyBlock()->without_terminator()) {
+    if (op.getNumResults() != 1 || op.getNumRegions() != 0)
+      continue;
+    auto ty = dyn_cast<IntegerType>(op.getResult(0).getType());
+    if (!ty || ty.getWidth() <= 1)
+      continue;
+    if (isa<synth::aig::AndInverterOp, synth::XorInverterOp, comb::AndOp,
+            comb::OrOp, comb::XorOp, comb::MuxOp>(op))
+      work.push_back(&op);
+  }
+  for (Operation *op : work) {
+    Type ty = op->getResult(0).getType();
+    unsigned w = cast<IntegerType>(ty).getWidth();
+    OpBuilder b(op);
+    Type i1 = b.getI1Type();
+    SmallVector<Value> bits;
+    for (unsigned i = 0; i < w; ++i) {
+      Operation *c = b.clone(*op);
+      for (OpOperand &o : c->getOpOperands())
+        if (o.get().getType() == ty)
+          o.set(comb::ExtractOp::create(b, op->getLoc(), i1, o.get(), i));
+      c->getResult(0).setType(i1);
+      bits.push_back(c->getResult(0));
+    }
+    std::reverse(bits.begin(), bits.end());
+    Value cat = comb::ConcatOp::create(b, op->getLoc(), bits);
+    op->getResult(0).replaceAllUsesWith(cat);
+    op->erase();
   }
 }
 
@@ -626,14 +683,19 @@ LogicalResult RetimeRegistersPass::bitBlast(hw::HWModuleOp mod) {
   pm.addPass(circt::createConvertCombToSynth());
   pm.addPass(createCSEPass());
   pm.addPass(createCanonicalizerPass());
-  pm.addPass(circt::synth::createLowerWordToBits());
-  pm.addPass(createCSEPass());
+  if (failed(runPipeline(pm, mod)))
+    return failure();
+  splitBitwise(mod);
+  OpPassManager pm2(hw::HWModuleOp::getOperationName());
+  pm2.addPass(createCanonicalizerPass());
+  pm2.addPass(circt::synth::createLowerWordToBits());
+  pm2.addPass(createCSEPass());
   circt::synth::LowerVariadicOptions lv;
   lv.timingAware = false;
-  pm.addPass(circt::synth::createLowerVariadic(lv));
-  pm.addPass(createCanonicalizerPass());
-  pm.addPass(createCSEPass());
-  return runPipeline(pm, mod);
+  pm2.addPass(circt::synth::createLowerVariadic(lv));
+  pm2.addPass(createCanonicalizerPass());
+  pm2.addPass(createCSEPass());
+  return runPipeline(pm2, mod);
 }
 
 //===----------------------------------------------------------------------===//
@@ -642,10 +704,10 @@ LogicalResult RetimeRegistersPass::bitBlast(hw::HWModuleOp mod) {
 
 namespace {
 struct ClassKey {
-  void *clk, *rst;
+  void *clk, *rst, *en;
   bool async;
   bool operator==(const ClassKey &o) const {
-    return clk == o.clk && rst == o.rst && async == o.async;
+    return clk == o.clk && rst == o.rst && en == o.en && async == o.async;
   }
 };
 } // namespace
@@ -903,6 +965,12 @@ void RetimeRegistersPass::retimeModule(hw::HWModuleOp mod,
   if (!dontTouch.getValue().empty())
     dtRe = std::make_unique<llvm::Regex>(dontTouch.getValue());
 
+  auto term = cast<hw::OutputOp>(mod.getBodyBlock()->getTerminator());
+  auto enOf = [&](seq::FirRegOp reg) -> void * {
+    auto idx = reg->getAttrOfType<IntegerAttr>(kEnableMarker);
+    return idx ? term.getOperand(enBase + idx.getInt()).getAsOpaquePointer()
+               : nullptr;
+  };
   // Group movable registers into classes.
   SmallVector<std::pair<ClassKey, SmallVector<seq::FirRegOp>>> classes;
   for (auto reg : mod.getBodyBlock()->getOps<seq::FirRegOp>()) {
@@ -912,7 +980,7 @@ void RetimeRegistersPass::retimeModule(hw::HWModuleOp mod,
       continue;
     ClassKey k{reg.getClk().getAsOpaquePointer(),
                reg.hasReset() ? reg.getReset().getAsOpaquePointer() : nullptr,
-               reg.hasReset() && reg.getIsAsync()};
+               enOf(reg), reg.hasReset() && reg.getIsAsync()};
     auto it = llvm::find_if(classes, [&](auto &p) { return p.first == k; });
     if (it == classes.end()) {
       classes.push_back({k, {}});
@@ -936,7 +1004,7 @@ void RetimeRegistersPass::retimeModule(hw::HWModuleOp mod,
         continue;
       ClassKey k{reg.getClk().getAsOpaquePointer(),
                  reg.hasReset() ? reg.getReset().getAsOpaquePointer() : nullptr,
-                 reg.hasReset() && reg.getIsAsync()};
+                 enOf(reg), reg.hasReset() && reg.getIsAsync()};
       if (k == key) {
         g.regs.push_back(reg);
         inClass.insert(reg);
@@ -1037,8 +1105,8 @@ void RetimeRegistersPass::retimeModule(hw::HWModuleOp mod,
     llvm::json::Object cls;
     cls["registers_before"] = (int64_t)g.regs.size();
     cls["reset"] = rst ? (async ? "async" : "sync") : "none";
-    cls["enable"] = (bool)(clk.getDefiningOp<seq::ClockGateOp>() &&
-                           clk.getDefiningOp()->hasAttr(kEnableMarker));
+    Attribute enAttr = sample->getAttr(kEnableMarker);
+    cls["enable"] = (bool)enAttr;
     cls["nodes"] = (int64_t)g.nodes.size();
     if (bad) {
       cls["status"] = "skipped: register-only loop";
@@ -1112,10 +1180,28 @@ void RetimeRegistersPass::retimeModule(hw::HWModuleOp mod,
       std::mt19937_64 rng(seed.getValue() * 7919 + ci);
       const double densities[] = {0.0, 1.0, 0.5, 0.1, 0.9, 0.25, 0.75, 0.03};
       DenseMap<Value, uint64_t> src;
-      for (int round = 0; round < 16 && histLane < 0; ++round) {
+      // A host register's own initial value (preset, else constant reset
+      // value; 0 if neither): round 0 holds every host register at it and
+      // every port at 0. The registers of a class retimed earlier are host
+      // here, and their presets are what makes the logic they feed produce
+      // this class's initial values; random values rarely do.
+      auto initOf = [&](Value v) -> uint64_t {
+        auto reg = v.getDefiningOp<seq::FirRegOp>();
+        if (!reg)
+          return 0;
+        if (auto p = reg.getPresetAttr())
+          return p.getValue().isZero() ? 0 : ~0ull;
+        if (reg.hasReset())
+          if (auto c = reg.getResetValue().getDefiningOp<hw::ConstantOp>())
+            return c.getValue().isZero() ? 0 : ~0ull;
+        return 0;
+      };
+      for (int round = -1; round < 16 && histLane < 0; ++round) {
         src.clear();
-        double dens = densities[round % 8];
-        auto laneValue = [&](Value) {
+        double dens = densities[(round < 0 ? 0 : round) % 8];
+        auto laneValue = [&](Value hv) {
+          if (round < 0)
+            return initOf(hv);
           if (dens == 0.0)
             return (uint64_t)0;
           if (dens == 1.0)
@@ -1173,7 +1259,9 @@ void RetimeRegistersPass::retimeModule(hw::HWModuleOp mod,
       }
     }
     bool justified = histLane >= 0;
-    if (!justified && rst)
+    // Without a justified history the new registers of a backward move have
+    // no value that matches the original's initial state: forward only.
+    if (!justified)
       s.allowBackward = false;
     cls["justified"] = justified;
 
@@ -1211,9 +1299,9 @@ void RetimeRegistersPass::retimeModule(hw::HWModuleOp mod,
     }
     if (best >= p0 || !fits(best)) {
       std::fill(s.r.begin(), s.r.end(), 0);
-      cls["status"] = justified || !rst ? "unchanged: no shorter period"
-                                        : "unchanged: reset values not "
-                                          "justified, forward moves only";
+      cls["status"] = justified ? "unchanged: no shorter period"
+                                : "unchanged: initial values not "
+                                  "justified, forward moves only";
       cls["period_after_levels"] = p0;
       cls["registers_after"] = (int64_t)g.regs.size();
       exposeRegs();
@@ -1310,6 +1398,8 @@ void RetimeRegistersPass::retimeModule(hw::HWModuleOp mod,
           nr = seq::FirRegOp::create(b, loc, prev, clk, name,
                                      hw::InnerSymAttr(), preset);
         }
+        if (enAttr)
+          nr->setAttr(kEnableMarker, enAttr);
         taps.push_back(nr);
         prev = nr;
         ++newCount;
@@ -1482,7 +1572,8 @@ void RetimeRegistersPass::runOnOperation() {
       if (failed(runPipeline(pre, m)))
         return signalPassFailure();
     }
-    if (recognizeEnables)
+    enCount = 0;
+    if (recognizeEnables && !hadInstances.count(m))
       extractEnables(m);
     splitRegisters(m);
     if (failed(bitBlast(m))) {

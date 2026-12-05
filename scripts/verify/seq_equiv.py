@@ -195,6 +195,14 @@ write_aiger -zinit {aig}
     # 1. BMC: a real mismatch (and every control) fails here, fast; a clean
     #    run is also the base case of the k-induction below.
     log = abc(f"bmc3 -F {depth}", "bmc")
+    if "Does not work for combinational networks" in log:
+        # no state left after Yosys' clean-up (nothing to compare over time)
+        log = abc("iprove", "iprove")
+        if re.search(r"Networks are equivalent|UNSATISFIABLE", log):
+            return "PROVED (combinational, iprove)"
+        if re.search(r"NOT EQUIVALENT|Networks are not equivalent|SATISFIABLE", log):
+            return "FAIL (frame 0, iprove)"
+        return "UNKNOWN"
     m = re.search(r"was asserted in frame (\d+)", log)
     if m:
         return f"FAIL (frame {m.group(1)}, bmc)"

@@ -8,7 +8,7 @@
 // no history produces both, so the class is not moved backward (forward
 // moves only, here none) and the report says why.
 // CHECK: [retime-registers] ones | retimed
-// CHECK: [retime-registers] conflict | unchanged: reset values not justified
+// CHECK: [retime-registers] conflict | unchanged: initial values not justified
 // JSON: "justified": true
 // JSON: "justified": false
 hw.module @ones(in %clk : i1, in %rst : i1, in %a : i8, in %b : i8, out p : i8) {
