@@ -2,8 +2,11 @@
 for a set of recipes, recorded with the code before the option registry
 (the legacy environment variables read directly) in
 data/golden_cmdlines.json; test_options.py checks that the flow builds
-the same lines from the same environment and from the same settings given as
-dotted options. No tool runs. Regenerate (only for an intended change):
+the same lines from the same settings given as options: the removed
+variables through options.legacy_to_settings, and the legacy forms of the
+scoped commands (syn.adders.prefix2/cells2.*, syn.clock_gating.data_gate,
+refused from release 14 on) as their syn.scoped entries (scoped_form).
+No tool runs. Regenerate (only for an intended change):
 python3 -c 'import golden_cmdlines as g, json, pathlib; ...' (see record()).
 """
 import json
@@ -98,13 +101,48 @@ CASES = {
 
 
 
-def record(scripts, attributes=False, only=None):
+# Cases release 14 refuses: a legacy second window that overlaps the global
+# one (the scoped form refuses overlapping windows, so it has no equivalent).
+# Their recorded lines stay in the data file as history.
+REFUSED = {"two_prefix_direct": "its width window meets"}
+
+
+def scoped_form(settings):
+    """`settings` with the legacy forms of the scoped commands replaced by
+    the syn.scoped entries they translate to (scoping.legacy_entries)."""
+    from circt_flow import scoping
+    s = dict(settings)
+    entries = []
+    dg = s.pop("syn.clock_gating.data_gate", None)
+    if dg:
+        by_mode = {}
+        for part in str(dg).split(","):
+            f = part.strip().split("@")
+            by_mode.setdefault(f[2] if len(f) == 3 else "zero", []).append("@".join(f[:2]))
+        for mode, ts in by_mode.items():
+            entries.append({"command": "gate_register", "targets": ts, "values": {"detect": mode}})
+    lo, hi = s.pop("syn.adders.cells2.min_width", None), s.pop("syn.adders.cells2.max_width", None)
+    if lo is not None:
+        entries.append({"command": "map_adders", "targets": [scoping.width_target(lo, hi or None)],
+                        "values": {"form": "cells"}})
+    lo, hi = s.pop("syn.adders.prefix2.min_width", None), s.pop("syn.adders.prefix2.max_width", None)
+    v = {k: s.pop("syn.adders.prefix2." + k) for k in ("arch", "isolate_inputs", "boundary")
+         if "syn.adders.prefix2." + k in s}
+    if lo is not None:
+        entries.append({"command": "map_adders", "targets": [scoping.width_target(lo, hi or None)],
+                        "values": {"form": "prefix", **v}})
+    if entries:
+        s["syn.scoped"] = entries
+    return s
+
+
+def record(scripts, attributes=True, only=None):
     if str(scripts) not in sys.path:
         sys.path.insert(0, str(scripts))
     from circt_flow import stages, config, abc_partition
     out = {}
     for name, (env, yaml_extra) in sorted(CASES.items()):
-        if only and name not in only:
+        if (only and name not in only) or (name in REFUSED and not only):
             continue
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
@@ -131,11 +169,8 @@ def record(scripts, attributes=False, only=None):
             try:
                 kw = dict(circt_abc_opt="/BIN/circt-abc-opt", circt_opt="/BIN/circt-opt",
                           abc_bin="/BIN/abc", partitions=parts)
-                if attributes:
-                    from circt_flow import options
-                    kw["settings"] = options.legacy_to_settings(env)
-                else:
-                    os.environ.update(env)
+                from circt_flow import options
+                kw["settings"] = scoped_form(options.legacy_to_settings(env))
                 cfg = config.FlowConfig.load(td / "flow.yaml", td / "out", **kw)
                 stages._run = lambda cmd, stdout=None, env=None: cmds.append([str(c) for c in cmd])
                 stages._binary_has_pass = lambda b, p: True

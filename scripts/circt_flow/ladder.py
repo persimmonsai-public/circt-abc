@@ -2008,17 +2008,17 @@ def run_flow(cfg, mode: Optional[str] = None, jobs: Optional[int] = None,
     from . import options
     S = options.of(cfg)
     # run.ladder.submit / .cancel: pnr.ladder's own keys are in `spec`; an
-    # argument or the legacy variable replaces them
+    # argument replaces them
     submit = (S["run.ladder.submit"]
-              if S.source("run.ladder.submit") in ("argument", "env") else None)
+              if S.source("run.ladder.submit") == "argument" else None)
     if submit:
-        check_template(submit, SUBMIT_KEYS, "CIRCT_FLOW_LADDER_SUBMIT",
+        check_template(submit, SUBMIT_KEYS, "run.ladder.submit",
                        (("cmd", "cmdq"),))
         over["submit"] = submit
     cancel = (S["run.ladder.cancel"]
-              if S.source("run.ladder.cancel") in ("argument", "env") else None)
+              if S.source("run.ladder.cancel") == "argument" else None)
     if cancel:
-        check_template(cancel, CANCEL_KEYS, "CIRCT_FLOW_LADDER_CANCEL", ("name",))
+        check_template(cancel, CANCEL_KEYS, "run.ladder.cancel", ("name",))
         over["cancel"] = cancel
     if over:
         spec = LadderSpec(**{**spec.__dict__, **over})

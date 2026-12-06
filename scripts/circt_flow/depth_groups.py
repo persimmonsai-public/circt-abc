@@ -154,9 +154,7 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--opt", required=True)
     ap.add_argument("--adder-arch", default=None,
-                    help="option syn.adders.arch (default BRENT-KUNG; the legacy "
-                    "variable CIRCT_FLOW_ADDER_ARCH applies, with a warning, "
-                    "when this is not given)")
+                    help="option syn.adders.arch (default BRENT-KUNG)")
     ap.add_argument("--report")
     ap.add_argument("--floor", type=int, default=16)
     a = ap.parse_args()

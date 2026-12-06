@@ -203,8 +203,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="NAME=VALUE",
         help="Set an option (options.py; `python3 -m circt_flow options` "
-        "lists them). Repeatable; wins over the flow.yaml, the tech pack and "
-        "the legacy CIRCT_FLOW_* variables.",
+        "lists them). Repeatable; wins over the flow.yaml and the tech pack.",
     )
     p.add_argument(
         "--settings",
@@ -216,8 +215,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--strict",
         action="store_true",
-        help="Refuse legacy CIRCT_FLOW_* / CIRCT_VT_* variables and any "
-        "unknown such name in the environment.",
+        help="Refuse any unknown CIRCT_FLOW_* / CIRCT_VT_* name in the "
+        "environment (the removed legacy variables are refused always).",
     )
     p.add_argument(
         "--pnr",

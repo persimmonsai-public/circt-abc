@@ -92,7 +92,7 @@ def prepare(cfg: FlowConfig, executed: Optional[list] = None) -> Optional[FlowCo
     stages.EXECUTED.extend(executed or ())
     # The options were resolved when the config was loaded (options.py);
     # the stages read cfg.settings, never the environment. The pack's
-    # defaults (flow.env, flow.options) are one of its sources.
+    # defaults (flow.options) are one of its sources.
     for name, v in sorted(cfg.settings.overridden().items()):
         if cfg.settings.source(name) == "techpack" and \
                 not name.startswith("flow.pack."):

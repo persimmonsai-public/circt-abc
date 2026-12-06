@@ -233,8 +233,20 @@ def test_bad_scoped_values_are_refused_at_load(tmp_path, value, pat):
 # ---------------------------------------------------------------- applied or refused
 
 def _cfg(tmp_path, settings=None, core=True, env=None, strict=False):
+    """`env`: removed legacy variables, given as the options they translate
+    to (options.legacy_to_settings)."""
     f, out = _flow(tmp_path, core=core)
-    return FlowConfig.load(f, out, settings=settings, env=env or {}, strict=strict, **_KW)
+    if env:
+        settings = {**options.legacy_to_settings(env), **(settings or {})}
+    return FlowConfig.load(f, out, settings=settings, strict=strict, **_KW)
+
+
+@pytest.fixture
+def before_removal(monkeypatch):
+    """The legacy forms of the scoped commands were translated (and warned)
+    up to release 13; release 14 refuses them. The translation code is still
+    there, and these tests keep its equivalence with the scoped form."""
+    monkeypatch.setattr(options, "CURRENT_RELEASE", options.LEGACY_ENV_REMOVED_IN - 1)
 
 
 def test_precheck_refuses_targets_that_match_nothing(tmp_path):
@@ -440,6 +452,7 @@ _SCOPED = [{"command": "gate_register", "targets": ["leaf/q@0-2", "leaf/q@3-11"]
             "values": {"arch": "HAN-CARLSON", "boundary": 1}}]
 
 
+@pytest.mark.usefixtures("before_removal")
 def test_legacy_forms_and_scoped_form_build_the_same_commands(tmp_path):
     with redirect_stderr(io.StringIO()) as err:
         leg = _cfg(tmp_path / "a", env=_LEG)
@@ -454,10 +467,11 @@ def test_legacy_forms_and_scoped_form_build_the_same_commands(tmp_path):
     assert any("min-width=11 max-width=80 arch=HAN-CARLSON boundary=1" in x for x in cs)
     # the per-target record names the legacy origin
     a = scoping.record_extra(leg)["scoped_applied"]
-    assert a[0]["origin"] == "syn.clock_gating.data_gate (env)"
+    assert a[0]["origin"] == "syn.clock_gating.data_gate (argument)"
     assert {x["status"] for x in a} == {"checked"} or {x["status"] for x in a} == {"unchecked"}
 
 
+@pytest.mark.usefixtures("before_removal")
 def test_legacy_option_set_by_argument_is_translated_and_warned(tmp_path):
     with redirect_stderr(io.StringIO()) as err:
         cfg = _cfg(tmp_path, {"syn.adders.cells2.min_width": 8, "syn.adders.cells2.max_width": 8})
@@ -478,35 +492,7 @@ def test_legacy_forms_refused_under_strict_and_from_their_release(tmp_path, monk
     assert len(scoping.entries(cfg.settings)) == 3
 
 
-def test_legacy_guidance_one_warning_naming_the_scoped_form(tmp_path, monkeypatch):
-    """a legacy variable of a legacy form gets ONE warning per form,
-    naming the variables and recommending the scoped form (not the dotted
-    name, itself deprecated); the --strict refusal recommends it too."""
-    monkeypatch.setattr(scoping, "_WARNED", set())
-    monkeypatch.setattr(options, "_WARNED", set())
-    env = {"CIRCT_FLOW_PREFIX2_ADDERS": "11", "CIRCT_FLOW_PREFIX2_MAX_WIDTH": "80",
-           "CIRCT_FLOW_PREFIX2_ARCH": "HAN-CARLSON", "CIRCT_FLOW_DATA_GATE": "leaf/q@1-4"}
-    with redirect_stderr(io.StringIO()) as err:
-        _cfg(tmp_path / "a", env=env)
-        _cfg(tmp_path / "b", env=env)                      # repeated in a process: nothing new
-    w = [x for x in err.getvalue().splitlines() if "WARNING" in x]
-    assert len(w) == 2, w
-    pre = next(x for x in w if "prefix2" in x)
-    assert all(v in pre for v in ("CIRCT_FLOW_PREFIX2_ADDERS='11'", "CIRCT_FLOW_PREFIX2_MAX_WIDTH='80'",
-                                  "CIRCT_FLOW_PREFIX2_ARCH='HAN-CARLSON'"))
-    assert "use syn.scoped map_adders" in pre
-    assert "use syn.scoped gate_register" in next(x for x in w if "data_gate" in x)
-    assert not any("set syn.adders.prefix2" in x or "set syn.clock_gating.data_gate" in x for x in w)
-    for var, form in (("CIRCT_FLOW_PREFIX2_ADDERS", "map_adders"), ("CIRCT_FLOW_DATA_GATE", "gate_register")):
-        with pytest.raises(options.OptionError, match=f"--strict: legacy environment variable {var} "
-                                                      f"is set; use syn.scoped {form}"):
-            _cfg(tmp_path / "s", env={var: env[var]}, strict=True)
-    # an ordinary legacy variable keeps its own warning (the option is no legacy form)
-    with redirect_stderr(io.StringIO()) as err:
-        options.resolve(env={"CIRCT_FLOW_MAX_FANOUT": "5"})
-    assert "set syn.fanout.max instead" in err.getvalue()
-
-
+@pytest.mark.usefixtures("before_removal")
 def test_second_window_option_without_min_width_is_ignored_as_before(tmp_path, monkeypatch):
     """prefix2.arch / cells2.max_width without their min_width
     build nothing (as the legacy variables did): the warning says so (not "translated"),
@@ -549,33 +535,11 @@ def test_dotted_legacy_forms_refused_from_their_release(tmp_path, monkeypatch):
     assert len(scoping.entries(_cfg(tmp_path / "s", {"syn.scoped": _SCOPED}).settings)) == 3
 
 
-def test_legacy_empty_forms_pass_on_without_strict(tmp_path):
-    """Without --strict a legacy form the variable accepted (an empty prefix2
-    window, a data-gate slice written hi-lo) is passed on in the legacy
-    text, warned, recorded "unchecked"; under --strict
-    and as a scoped form it is refused."""
-    env = {"CIRCT_FLOW_PREFIX2_ADDERS": "56", "CIRCT_FLOW_PREFIX2_MAX_WIDTH": "20",
-           "CIRCT_FLOW_DATA_GATE": "leaf/q@4-1"}
-    with redirect_stderr(io.StringIO()) as err:
-        cfg = _cfg(tmp_path / "a", env=env)
-        cmd = _struct_cmd(cfg)
-    lib = cfg.design.lib
-    # the legacy text: verbatim slices; prefix2 min/max as given
-    assert "--data-gate-enables=slices=leaf/q@4-1" in cmd
-    assert (f"--map-prefix-adders=enable-prefix-adders=true liberty={lib} min-width=56 "
-            f"max-width=20 arch=SKLANSKEY") in cmd
-    assert "legacy form" in err.getvalue()
-    a = {x["target"]: x for x in scoping.record_extra(cfg)["scoped_applied"]}
-    assert a["width:56-20"]["status"] == a["leaf/q@4-1"]["status"] == "unchecked"
-    assert "empty width window" in a["width:56-20"]["detail"]
-    assert "empty slice" in a["leaf/q@4-1"]["detail"]
-    with redirect_stderr(io.StringIO()) as err:
-        scoping._WARNED.clear()
-        scoping.plan(cfg)
-    assert "passed on unchanged" in err.getvalue()
-    # under --strict: refused (the legacy forms at all, and the empty window)
-    with pytest.raises(options.OptionError, match="--strict"):
-        _cfg(tmp_path / "b", env=env, strict=True)
+@pytest.mark.usefixtures("before_removal")
+def test_legacy_empty_forms_refused_under_strict(tmp_path):
+    """An empty prefix2 window is refused under --strict, and as a scoped
+    form. (Without --strict the legacy variables passed such a window, and a
+    hi-lo data-gate slice, on verbatim; the variables are gone.)"""
     S = options.resolve(argument={"syn.adders.prefix2.min_width": 8,
                                   "syn.adders.prefix2.max_width": 3}, warn=False)
     S.strict = True
@@ -675,6 +639,7 @@ def _plan_of(settings, lib, core=None):
 
 
 @needs_tool
+@pytest.mark.usefixtures("before_removal")
 def test_data_gating_pass_same_output_and_report_checked(tmp_path):
     src = TESTS / "data-gate-enables" / "data_gate.mlir"
     with redirect_stderr(io.StringIO()):
@@ -696,6 +661,7 @@ def test_data_gating_pass_same_output_and_report_checked(tmp_path):
 
 
 @needs_tool
+@pytest.mark.usefixtures("before_removal")
 def test_prefix_window_pass_same_output_as_legacy(tmp_path):
     lib = TESTS / "map-prefix-adders" / "prefix.lib"
     src = TESTS / "map-prefix-adders" / "adds.mlir"
@@ -714,6 +680,7 @@ def test_prefix_window_pass_same_output_as_legacy(tmp_path):
 
 
 @needs_tool
+@pytest.mark.usefixtures("before_removal")
 def test_adder_cells_pass_same_output_as_legacy(tmp_path):
     lib = TESTS / "map-adder-chains" / "adders.lib"
     src = TESTS / "map-adder-chains" / "max_width.mlir"
@@ -735,8 +702,9 @@ def test_adder_cells_pass_same_output_as_legacy(tmp_path):
         scoping.postcheck(pn, en, Sn)
 
 
+@pytest.mark.usefixtures("before_removal")
 def test_legacy_form_without_strict_passes_on(tmp_path):
-    """CIRCT_FLOW_PREFIX2_ADDERS=56 on a
+    """syn.adders.prefix2.min_width=56 on a
     design without such adders runs with the legacy pass text, with the
     deprecation warning and a 'matched nothing' warning; status unchecked.
     The scoped form, and the legacy form under --strict, are refused."""
@@ -747,8 +715,8 @@ def test_legacy_form_without_strict_passes_on(tmp_path):
             cmd = next(c for c in golden_cmdlines.stage_commands(cfg)
                        if c[-2:] == ["-o", str(cfg.struct_mlir)])
     w = err.getvalue()
-    assert "syn.adders.prefix2.* is a legacy form (set by CIRCT_FLOW_PREFIX2_ADDERS='56' (env))" in w
-    assert "legacy syn.adders.prefix2.* (env) width:56-: matched no adder" in w
+    assert "syn.adders.prefix2.* is a legacy form (set by syn.adders.prefix2.min_width (argument))" in w
+    assert "legacy syn.adders.prefix2.* (argument) width:56-: matched no adder" in w
     assert any(x.startswith("--map-prefix-adders=enable-prefix-adders=true liberty=/LIB/a.lib "
                             "min-width=56 max-width=0 arch=SKLANSKEY") for x in cmd)
     a = scoping.record_extra(cfg)["scoped_applied"]

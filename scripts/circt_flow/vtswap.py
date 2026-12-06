@@ -455,8 +455,7 @@ class VtSwapSpec:
     ladder_escalate: str = ""
     close_margin_ps: float = 0.0
     # A ladder token above which the swap never moves a flop (cell names
-    # matching DFF); "" is no cap. The legacy variable CIRCT_VT_FLOP_CAP
-    # (option syn.vt_swap.flop_cap / post.flop_cap) is read during the transition.
+    # matching DFF); "" is no cap. Option syn.vt_swap.flop_cap / post.flop_cap.
     flop_cap: str = ""
 
 

@@ -62,7 +62,7 @@ class OptionInfo:
         if self.binds:
             lines.append(f"  binds: {'; '.join(self.binds)}")
         if self.legacy_env:
-            lines.append(f"  legacy variable: {', '.join(self.legacy_env)} (deprecated)")
+            lines.append(f"  replaces: {', '.join(self.legacy_env)} (removed)")
         return "\n".join(lines)
 
     __str__ = text
@@ -348,7 +348,7 @@ class AttrDB:
         return OptionInfo(name, o.type, s.get(name), o.default, s.source(name),
                           self._s._set_at.get(name), o.unit, o.range, o.choices,
                           o.help, tuple(map(str, o.binds)),
-                          o.legacy_env, stage_of(name))
+                          options.removed_vars(name), stage_of(name))
 
     def help(self, name: str = "") -> str:
         """The option's help (type, default, value, source, what it binds,

@@ -567,21 +567,19 @@ class Session:
     def _input_record(self) -> dict:
         """What the stages done so far were made from, besides the options
         (session.json "inputs", compared by resume): the recipe files (flow.yaml,
-        tech pack, manifest, ABC script, mode SDCs; path and sha256), the legacy
-        CIRCT_FLOW_* / CIRCT_VT_* variables of the environment, the circt-abc
-        commit."""
+        tech pack, manifest, ABC script, mode SDCs; path and sha256) and the
+        circt-abc commit. (The legacy variables recorded up to release 13 are
+        refused at load since release 14; an old record's are not compared.)"""
         cfg = self._load()
         if self._git is None:
             self._git = provenance_settings._git(cfg.root)
-        env = {k: v for k, v in sorted(os.environ.items())
-               if k.startswith(options.LEGACY_PREFIXES) and not options.is_interface_var(k)}
-        return {"recipe_files": provenance_settings.recipe_files(cfg), "legacy_env": env,
+        return {"recipe_files": provenance_settings.recipe_files(cfg),
                 "circt_abc": dict(self._git)}
 
     def _check_resumed(self, st: dict, allow_changed: bool) -> None:
         """The inputs recorded in session.json against the
-        present ones. A recipe file of the same path with other content, a
-        changed legacy variable, another circt-abc commit: refused (the done
+        present ones. A recipe file of the same path with other content,
+        another circt-abc commit: refused (the done
         stages were made from the old ones), or with allow_changed=True a
         warning. A file whose path changed was chosen again (a load argument
         given to resume) and is not compared."""
@@ -598,10 +596,6 @@ class Session:
                 diffs.append(f"{role} {old['path']} changed")
             elif new is None and old.get("sha256") is not None and not Path(old["path"]).exists():
                 diffs.append(f"{role} {old['path']} is gone")
-        oe, ne = rec.get("legacy_env", {}), now["legacy_env"]
-        for k in sorted(set(oe) | set(ne)):
-            if oe.get(k) != ne.get(k):
-                diffs.append(f"environment {k}: {oe.get(k)!r} then, {ne.get(k)!r} now")
         oc, nc = rec.get("circt_abc", {}), now["circt_abc"]
         if oc.get("commit") != nc.get("commit"):
             diffs.append(f"circt-abc commit {str(oc.get('commit'))[:12]} then, "

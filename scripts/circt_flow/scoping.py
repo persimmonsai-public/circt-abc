@@ -26,9 +26,10 @@ own report on stderr (a slice the pass skipped, an instance that built
 nothing: refused). `<out>/settings.json` records the result per target
 (`scoped_applied`).
 
-Legacy forms, translated to scoped entries and deprecated like the legacy
-environment variables (warning now; refused under --strict and from
-options.LEGACY_ENV_REMOVED_IN on):
+Legacy forms, translated to scoped entries in releases 11 to 13 (with a
+warning; refused under --strict) and refused, like the legacy environment
+variables, from options.LEGACY_ENV_REMOVED_IN (14) on. The translation code
+below is what those releases ran; check() refuses before it is reached:
 
     syn.clock_gating.data_gate  (CIRCT_FLOW_DATA_GATE)   reg@lo-hi[@zero|xor],...
     syn.adders.prefix2.*        (CIRCT_FLOW_PREFIX2_*)   a second prefix window
@@ -341,15 +342,8 @@ def _family(name: str) -> str:
 
 
 def _set_by(s, names) -> str:
-    """'CIRCT_FLOW_PREFIX2_ADDERS='56' (env); syn.adders.prefix2.arch (argument)'."""
-    out = []
-    reg = options.registry()
-    used = getattr(s, "legacy_used", {}) or {}
-    for n in names:
-        src = s.source(n)
-        vs = [v for v in reg[n].legacy_env if v in used] if src == "env" else []
-        out.append(", ".join(f"{v}={used[v]!r}" for v in vs) + " (env)" if vs else f"{n} ({src})")
-    return "; ".join(out)
+    """'syn.adders.prefix2.min_width (recipe); syn.adders.prefix2.arch (argument)'."""
+    return "; ".join(f"{n} ({s.source(n)})" for n in names)
 
 
 def check(s) -> None:
@@ -378,6 +372,9 @@ def check(s) -> None:
             msg = (f"{', '.join(names)} (set by {_set_by(s, names)}) has no effect without "
                    f"{lo}: no second window is built, the value is ignored (as before); "
                    f"a second window is {rep}")
+        elif removed:
+            msg = (f"{fam} is a legacy form (set by {_set_by(s, names)}), removed in release "
+                   f"{options.LEGACY_ENV_REMOVED_IN}: use {rep}")
         else:
             msg = (f"{fam} is a legacy form (set by {_set_by(s, names)}): use {rep}; it is "
                    f"translated to that scoped form now and no longer accepted from release "

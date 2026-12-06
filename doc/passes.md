@@ -26,10 +26,9 @@ In the flow every switch is an option of the registry
 (`scripts/circt_flow/options.py`, reference `doc/options.md`), set with
 `--set NAME=VALUE`, a flow config's `options:` mapping, a tech pack's
 `flow.options:` or the Python session (`doc/scripting.md`). The
-`CIRCT_FLOW_*` / `CIRCT_VT_*` names in the tables below are the legacy
-variables those options replace: accepted with a warning naming the option
-(`python3 -m circt_flow options --legacy` prints the table), refused under
-`--strict` and from release 13 on.
+legacy `CIRCT_FLOW_*` / `CIRCT_VT_*` variables those options replaced were
+removed in release 14: one that is set is an error naming its option
+(`python3 -m circt_flow options --legacy` prints the table).
 
 ## Registers
 
@@ -38,7 +37,7 @@ variables those options replace: accepted with a warning naming the option
 | `register-legalize` | on | Folds synchronous and non-constant resets into the D input, so the mapper sees two shapes: no reset, or asynchronous reset to a constant. |
 | `retime-registers` | off (`syn.retime.enable`) | Runs right before `register-mapper`. Inlines the module's children, splits registers into bits, bit-blasts the logic (compressor trees for arithmetic) and moves `seq.firreg`s through it to balance and-inverter depth (Leiserson-Saxe, FEAS steps). Port latency is unchanged. Registers form classes by clock, async reset and hold-mux enable, and each class is retimed with the others fixed. Reset values of backward moves are justified (else the class only moves forward). `witness=true` / `mode=none` serve the equivalence check. See [retiming.md](retiming.md). |
 | `register-mapper` | on | Bit-blasts every `seq.firreg` to flip-flop cells found in the liberty by function: a plain flop, an asynchronous-clear flop, an asynchronous-preset flop (a library with fewer shapes is mapped through inverted-D and tied-pin fallbacks). With `multibit=` it packs bits into multibit cells first. |
-| `data-gate-enables` | off, **experimental** | Rewrites named slices of a register whose next state is a plain hold mux so that the slice holds when loading would not change it (`zero`: load and slice both zero; `xor`: load equal to the slice), so bit-level `clock-gate-inference` puts the slice on a gate of its own whose enable follows the data. The rewrite is the identity on the register (proven combinationally by a SAT miter in `test_mapper_capabilities.py`); the gated result is a clock-gating equivalence, for which there is no sequential proof here. The compare ends at the gate's enable pin: check its setup slack. Option `slices=[module/]reg@lo-hi[@zero\|xor],...`; flow: `syn.clock_gating.data_gate` (legacy `CIRCT_FLOW_DATA_GATE`) or the scoped command `gate_register` (`doc/scripting.md`, section 7). Runs before `clock-gate-inference`. |
+| `data-gate-enables` | off, **experimental** | Rewrites named slices of a register whose next state is a plain hold mux so that the slice holds when loading would not change it (`zero`: load and slice both zero; `xor`: load equal to the slice), so bit-level `clock-gate-inference` puts the slice on a gate of its own whose enable follows the data. The rewrite is the identity on the register (proven combinationally by a SAT miter in `test_mapper_capabilities.py`); the gated result is a clock-gating equivalence, for which there is no sequential proof here. The compare ends at the gate's enable pin: check its setup slack. Option `slices=[module/]reg@lo-hi[@zero\|xor],...`; flow: the scoped command `gate_register` (the legacy `syn.clock_gating.data_gate` was removed in release 14) (`doc/scripting.md`, section 7). Runs before `clock-gate-inference`. |
 | `clock-gate-inference` | on | Turns groups of registers that share a hold enable into one gated clock with the hold mux removed, using the cheapest integrated clock-gating cell of the liberty (found by its `clock_gating_integrated_cell` attribute). Its options are listed below. |
 | `narrow-dead-register-bits`, `propagate-register-constants`, `narrow-constant-register-bits`, `remove-dead-registers`, `dedup-registers`, `narrow-array-registers`, `lower-aggregate-registers`, `lower-firmem`, `lower-clock-inverters` | see `Passes.td` | Register clean-ups that run before mapping: dead and constant bits, aggregate and array registers, small memories as registers. `dedup-registers` is off. |
 
@@ -76,9 +75,9 @@ All off or neutral by default; none names a cell.
 
 Flow: `clock_gating:` in the flow config, with the numbers under
 `flow.clock_gating:` in the pack (`scripts/circt_flow/clockgating.py`).
-Environment: `CIRCT_FLOW_NO_CLOCK_GATING=1` turns the pass off,
-`CIRCT_FLOW_CG_BITLEVEL=0` disables the bit-level resolution,
-`CIRCT_FLOW_CG_SELECT_DC=1` enables the select rewrite.
+Options: `syn.clock_gating.enable=false` turns the pass off,
+`syn.clock_gating.bit_level=false` disables the bit-level resolution,
+`syn.clock_gating.select_dont_care=true` enables the select rewrite.
 
 ## Arithmetic and shifters
 
@@ -92,13 +91,13 @@ section.
 | :--- | :--- | :--- | :--- |
 | `lower-comb-divmod` | on (a no-op without division) | none | `comb.divu` / `modu` / `divs` / `mods` (RTL `/` and `%` by a value that is not a constant) become a restoring divider: per dividend bit one compare, subtract and mux. CombToSynth cannot lower these operations, so before this pass such a design did not map. Signed forms divide the magnitudes; the quotient is negated when the signs differ and the remainder takes the dividend's sign, as SystemVerilog truncates. Division by zero gives a quotient of all ones and the dividend as remainder. |
 | `lower-scf-if-to-mux` | on (a no-op without `scf.if`) | none | An `scf.if` the front end leaves where a procedural `if` assigns a whole value in both branches becomes muxes: when both branches are straight-line and free of side effects, their operations move in front of it and each result becomes `comb.mux(cond, then, else)`; a struct or array result is muxed as an integer of its width. Before this pass the aggregate lowering could not flatten such a struct and the mapping stopped. An `scf.if` with a side effect or a nested region is kept. |
-| `set-adder-arch` | `BRENT-KUNG` in the flow | `CIRCT_FLOW_ADDER_ARCH` | Stamps the adder architecture on `comb.add` / `comb.icmp` so the lowering uses it. |
-| `lower-carry-in-adds` | off | `CIRCT_FLOW_ADD_CARRY_IN=1` | `a + b + zext(c)` (a variable single-bit third operand) is lowered by CombToSynth as two serial adds; `{a,1} + {b,c}` is the same sum in one carry-propagate add, so one architecture choice applies to it. Option `min-width`. |
-| `lower-barrel-shifts` | off | `CIRCT_FLOW_BARREL_SHIFT=1` | A variable shift becomes log2(width) stages of 2:1 muxes sharing their intermediate values. The default lowering builds a mux tree over every shifted copy (about width squared mux bits for the same depth). Options `min-width`, `min-amount-bits`. |
-| `map-adder-chains` | off | `CIRCT_FLOW_ADDER_CELLS=<min-width>` | ABC cannot emit a two-output cell, so a library's full/half-adder cells are invisible to it. This builds a wide add as a ripple chain of those cells (found by function, output-inverted shapes included). Options `min-width`, `max-width` (short chains only), `increments` (also `x + 1` as a half-adder chain). Flow: `CIRCT_FLOW_ADDER_CELLS_MAX`, `CIRCT_FLOW_ADDER_CELLS_INCREMENTS=0`. A second instance for another width range: `syn.adders.cells2.*` (legacy `CIRCT_FLOW_ADDCH2_MIN`, `_MAX`), or the scoped command `map_adders(form="cells")` on a width window. |
-| `map-prefix-adders` | off | `CIRCT_FLOW_PREFIX_ADDERS=<min-width>` | ABC's area recovery (`scorr`, `dc2`, `&deepsyn`) folds a parallel-prefix adder back into a near-ripple chain. This builds `a + b`, `a + b + 1` and `a + b + zext(c)` as a prefix network of library cells (Sklansky, Kogge-Stone, Han-Carlson or Brent-Kung, or each op's own `synth.test.arch` attribute) before ABC, and cells are boundaries ABC cannot undo. Options `min-width`, `max-width`, `arch`, `boundary=1` (each operand bit gets a NAND2 + NOR2 generate/propagate boundary and ABC maps everything behind it), `isolate-inputs=true` (the first prefix level is one NAND2 and one NOR2 per operand bit only). Flow: `CIRCT_FLOW_PREFIX_ARCH`, `CIRCT_FLOW_PREFIX_MAX_WIDTH`. A second instance for another width range: `syn.adders.prefix2.*` (legacy `CIRCT_FLOW_PREFIX2_ADDERS=<min-width>`, `_MAX_WIDTH`, `_ARCH`, `_ISOLATE=1`, `_BOUNDARY=1`), or the scoped command `map_adders(form="prefix")` on a width window. Each instance prints one report line, also when it built nothing. |
-| `map-compressor-cells` | off | `CIRCT_FLOW_MUL_CELLS=1` | Lowers multiplier compressor trees to full/half-adder cell instances (Dadda), with an optional Brent-Kung final adder built from cells (`prefix-final-adder`, `CIRCT_FLOW_MUL_CELLS_PREFIX=1`). Options `min-width`, `merge-adds` (fold `add(x, zext(add(rows of one compress)))` into one compress when the inner sum provably cannot wrap), `flatten-adds` (flatten nested adds, zero-extensions, shifts and compress row pairs into one compress plus one add; width-safe), `flatten-gated`, `flatten-max-terms`. Flow: `CIRCT_FLOW_MUL_CELLS_MIN_WIDTH`, `_MERGE`, `_FLATTEN`, `_FLATTEN_GATED=0`. Tree shape and cell use (all off by default): `tree=dadda\|wallace\|array` (`_TREE`), `gate-compressors` (every full/half adder as plain logic for ABC; `_GATES=1`), `cell-stages=N` (adder cells in the first N reduction stages only; `_CELL_STAGES`), `nand-pp` (two-input AND partial products enter the tree complemented; the self-dual adder cells carry the complement, undone once at the result rows; `_NANDPP=1`), `map-final-adder` (each tree's final two-row add is tagged so `map-adder-chains` leaves it to ABC; `_MAPFINAL=1`) with `map-final-min-width=N` (only final adds of at least N bits; `_MAPFINAL_MINW`). |
-| `limit-fanout` | off | pack `flow.fanout_buffer`, `CIRCT_FLOW_MAX_FANOUT` | Caps net fanout on the mapped netlist with a balanced buffer tree and touches only nets above the cap. A driver annotated `circt_abc.max_fanout = N` has its limit raised to N when N exceeds the global option; `map-shift-select` sets it on its digit selects when asked. |
+| `set-adder-arch` | `BRENT-KUNG` in the flow | `syn.adders.arch` | Stamps the adder architecture on `comb.add` / `comb.icmp` so the lowering uses it. |
+| `lower-carry-in-adds` | off | `syn.adders.carry_in` | `a + b + zext(c)` (a variable single-bit third operand) is lowered by CombToSynth as two serial adds; `{a,1} + {b,c}` is the same sum in one carry-propagate add, so one architecture choice applies to it. Option `min-width`. |
+| `lower-barrel-shifts` | off | `syn.shifters.barrel` | A variable shift becomes log2(width) stages of 2:1 muxes sharing their intermediate values. The default lowering builds a mux tree over every shifted copy (about width squared mux bits for the same depth). Options `min-width`, `min-amount-bits`. |
+| `map-adder-chains` | off | `syn.adders.cells.min_width` | ABC cannot emit a two-output cell, so a library's full/half-adder cells are invisible to it. This builds a wide add as a ripple chain of those cells (found by function, output-inverted shapes included). Options `min-width`, `max-width` (short chains only), `increments` (also `x + 1` as a half-adder chain). Flow: `CIRCT_FLOW_ADDER_CELLS_MAX`, `CIRCT_FLOW_ADDER_CELLS_INCREMENTS=0`. A second instance for another width range: `syn.adders.cells2.*` (legacy `CIRCT_FLOW_ADDCH2_MIN`, `_MAX`), or the scoped command `map_adders(form="cells")` on a width window. |
+| `map-prefix-adders` | off | `syn.adders.prefix.min_width` | ABC's area recovery (`scorr`, `dc2`, `&deepsyn`) folds a parallel-prefix adder back into a near-ripple chain. This builds `a + b`, `a + b + 1` and `a + b + zext(c)` as a prefix network of library cells (Sklansky, Kogge-Stone, Han-Carlson or Brent-Kung, or each op's own `synth.test.arch` attribute) before ABC, and cells are boundaries ABC cannot undo. Options `min-width`, `max-width`, `arch`, `boundary=1` (each operand bit gets a NAND2 + NOR2 generate/propagate boundary and ABC maps everything behind it), `isolate-inputs=true` (the first prefix level is one NAND2 and one NOR2 per operand bit only). Flow: `CIRCT_FLOW_PREFIX_ARCH`, `CIRCT_FLOW_PREFIX_MAX_WIDTH`. A second instance for another width range: `syn.adders.prefix2.*` (legacy `CIRCT_FLOW_PREFIX2_ADDERS=<min-width>`, `_MAX_WIDTH`, `_ARCH`, `_ISOLATE=1`, `_BOUNDARY=1`), or the scoped command `map_adders(form="prefix")` on a width window. Each instance prints one report line, also when it built nothing. |
+| `map-compressor-cells` | off | `syn.multipliers.cells` | Lowers multiplier compressor trees to full/half-adder cell instances (Dadda), with an optional Brent-Kung final adder built from cells (`prefix-final-adder`, `CIRCT_FLOW_MUL_CELLS_PREFIX=1`). Options `min-width`, `merge-adds` (fold `add(x, zext(add(rows of one compress)))` into one compress when the inner sum provably cannot wrap), `flatten-adds` (flatten nested adds, zero-extensions, shifts and compress row pairs into one compress plus one add; width-safe), `flatten-gated`, `flatten-max-terms`. Flow: `CIRCT_FLOW_MUL_CELLS_MIN_WIDTH`, `_MERGE`, `_FLATTEN`, `_FLATTEN_GATED=0`. Tree shape and cell use (all off by default): `tree=dadda\|wallace\|array` (`_TREE`), `gate-compressors` (every full/half adder as plain logic for ABC; `_GATES=1`), `cell-stages=N` (adder cells in the first N reduction stages only; `_CELL_STAGES`), `nand-pp` (two-input AND partial products enter the tree complemented; the self-dual adder cells carry the complement, undone once at the result rows; `_NANDPP=1`), `map-final-adder` (each tree's final two-row add is tagged so `map-adder-chains` leaves it to ABC; `_MAPFINAL=1`) with `map-final-min-width=N` (only final adds of at least N bits; `_MAPFINAL_MINW`). |
+| `limit-fanout` | off | pack `flow.fanout_buffer`, `syn.fanout.max` | Caps net fanout on the mapped netlist with a balanced buffer tree and touches only nets above the cap. A driver annotated `circt_abc.max_fanout = N` has its limit raised to N when N exceeds the global option; `map-shift-select` sets it on its digit selects when asked. |
 
 ### `map-shift-select`
 
@@ -173,11 +172,9 @@ shift_select:
   select_max_fanout: 8
 ```
 
-`shift_select: true` is `early: true` with the defaults. The environment
-variables `CIRCT_FLOW_SHIFT_SELECT_EARLY=1`, `CIRCT_FLOW_SHIFT_SELECT=1` (the
-older position, after `decode-mux-chains`) and
-`CIRCT_FLOW_SHIFT_SELECT_{MIN_ARMS,RADIX,WIDE,RECIPES,MAXFO,DIRECT,DONTCARE}`
-win over the config. A library without four-term cells (ASAP7 has the
+`shift_select: true` is `early: true` with the defaults. The options
+`syn.shifters.*` (`--set`) win over the config; `syn.shifters.late` is the
+older position, after `decode-mux-chains`. A library without four-term cells (ASAP7 has the
 three-term AO222/AOI222 but no four-term cell) runs with `wide: 1`.
 `examples/shift-select/` runs the pass on ASAP7 and reports what it changes.
 The flow keys of the options above are `select_dup_fanout`, `l2_range_gate`,
@@ -223,8 +220,7 @@ and the SAT miters `test_shift_select_window_form_*` on generated shifters.
 `python3 -m circt_flow.postlayout`): the swap never moves a flop (a cell whose
 name contains `DFF`, the swap script's test; a library whose flop names lack
 `DFF` gets no cap) above that token of the pack's `vt_flavours` ladder; empty
-is no cap. Options `syn.vt_swap.flop_cap` and `post.flop_cap` (legacy
-`CIRCT_VT_FLOP_CAP`).
+is no cap. Options `syn.vt_swap.flop_cap` and `post.flop_cap`.
 
 `pnr.post_layout.recover_opts` / `--recover-opts` (opt-in): a comma list of
 `seq_first` (flops lead the recovery order), `seq_pair` (flops lead the pair
@@ -268,8 +264,8 @@ the input and the seed only, so the result is reproducible on any machine and
 at any load. The option `-T <seconds>` is a wall-clock limit per chain: on a
 loaded machine a chain is cut short and the same input gives another netlist,
 so **no recipe in this repository uses it**. The built-in recipe takes `-J` from
-the option `deepsyn-no-improve` (default 3, flow variable
-`CIRCT_FLOW_DEEPSYN_J`); `deepsyn-time-sec` (`CIRCT_FLOW_DEEPSYN_SEC`) adds a
+the option `deepsyn-no-improve` (default 3, flow option
+`syn.abc.deepsyn_no_improve`); `deepsyn-time-sec` (`syn.abc.deepsyn_time_sec`) adds a
 `-T` and is kept only to reproduce old measurements. A larger `-J` buys area
 for runtime, deterministically. The `-J`, `-I` and `-S` values in
 `recipes/*.abc` and the example scripts are examples, not tuned settings.

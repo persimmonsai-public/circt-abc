@@ -3,7 +3,7 @@ tool commits and the pass pipeline as executed.
 
 Written into the run's output directory at the start of the run and again
 after synthesis (and after P&R): every option with value and source, the
-legacy environment variables that were used, the circt-abc commit (and
+circt-abc commit (and
 whether the tree was dirty), the circt-abc-opt binary's sha256, and every
 command the synthesis stages ran with its exact pass-option strings
 (stages.EXECUTED). `read(path)` returns the record; `explicit(record)` the
@@ -92,7 +92,6 @@ def record(cfg, stage: str = "") -> dict:
                   "circt_opt": str(cfg.circt_opt), "abc_bin": str(cfg.abc_bin)},
         "recipe_files": recipe_files(cfg),
         "strict": bool(getattr(s, "strict", False)),
-        "legacy_env_used": dict(sorted(getattr(s, "legacy_used", {}).items())),
         "legacy_env_removed_in_release": options.LEGACY_ENV_REMOVED_IN,
         "options": s.as_record(),
         "pipeline": [list(c) for c in stages.EXECUTED],

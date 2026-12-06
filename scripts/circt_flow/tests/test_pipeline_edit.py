@@ -38,7 +38,7 @@ def _cfg(td: Path, env=None, yaml_extra=None, partitions=None, **kw):
                 abc_bin="/BIN/abc", partitions=partitions)
     args.update(kw)
     if env:
-        args["settings"] = options.legacy_to_settings(env)
+        args["settings"] = golden_cmdlines.scoped_form(options.legacy_to_settings(env))
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         return config.FlowConfig.load(td / "flow.yaml", td / "out", **args)
 
@@ -63,7 +63,11 @@ def _pipe(tmp_path, **kw):
     return Pipeline(cfg=_cfg(tmp_path, **kw), listing=LISTING.get, has_pass=lambda b, p: True)
 
 
-TWO_PREFIX = {**golden_cmdlines.DIRECT_ENV, **golden_cmdlines.PREFIX2}
+# two map-prefix-adders calls: the global window capped below the second
+# (a scoped map_adders window; release 14 refuses overlapping windows)
+TWO_PREFIX = {**golden_cmdlines.DIRECT_ENV, "CIRCT_FLOW_PREFIX_MAX_WIDTH": "55",
+              "CIRCT_FLOW_ADDER_CELLS_MAX": "55",
+              **golden_cmdlines.PREFIX2}
 
 
 # ---------------------------------------------------------------- golden identity
@@ -74,6 +78,8 @@ def test_plan_without_edits_is_the_golden_command_lines():
     want = json.loads((HERE / "data" / "golden_cmdlines.json").read_text())
     import tempfile
     for name, (env, yaml_extra) in sorted(golden_cmdlines.CASES.items()):
+        if name in golden_cmdlines.REFUSED:
+            continue
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
             env = {k: v.replace("<OUT>", str(td)) for k, v in env.items()}

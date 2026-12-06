@@ -222,12 +222,14 @@ def _window_options(S) -> str:
 
 def pass_options(spec: Optional[dict], early: bool,
                  env=None) -> Optional[str]:
-    """pass_options_from for a parsed `shift_select:` spec and a legacy
-    environment mapping `env` (the variables win over `spec`, as before the
-    option registry); kept for the tests that compare the two forms."""
+    """pass_options_from for a parsed `shift_select:` spec and an old
+    environment mapping `env` of removed legacy variables, translated
+    (options.legacy_to_settings) and set over `spec` as the variables were;
+    kept for the tests that compare the two forms."""
     from . import options
     names = [n for n in options.registry() if n.startswith("syn.shifters.")]
     rec = options._shifters_from_yaml(
         {k: v for k, v in (spec or {}).items()} or None)
-    s = options.resolve(recipe=rec, env=env or {}, names=names, warn=False)
+    arg = {k: v for k, v in options.legacy_to_settings(env or {}).items() if k in names}
+    s = options.resolve(argument=arg, recipe=rec, names=names, warn=False)
     return pass_options_from(s, early)

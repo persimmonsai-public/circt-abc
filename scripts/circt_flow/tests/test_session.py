@@ -340,7 +340,7 @@ def test_resume_refuses_changed_inputs(flow, tmp_path, monkeypatch, capsys):
     quiet(s.elaborate)
     st = json.loads((tmp_path / "o" / "session.json").read_text())
     assert st["inputs"]["recipe_files"]["flow_yaml"]["sha256"]
-    assert st["inputs"]["legacy_env"] == {} and "commit" in st["inputs"]["circt_abc"]
+    assert "legacy_env" not in st["inputs"] and "commit" in st["inputs"]["circt_abc"]
     Session.resume(tmp_path / "o")                               # unchanged: fine
     # a changed flow.yaml
     orig = f.read_text()
@@ -351,9 +351,9 @@ def test_resume_refuses_changed_inputs(flow, tmp_path, monkeypatch, capsys):
     r = Session.resume(tmp_path / "o", allow_changed_inputs=True)
     assert r.done("elaborate") and "allow_changed_inputs: continued" in capsys.readouterr().err
     f.write_text(orig)
-    # a legacy variable set since
+    # a removed legacy variable set since: refused at load
     monkeypatch.setenv("CIRCT_FLOW_MAX_FANOUT", "7")
-    with pytest.raises(SessionError, match="environment CIRCT_FLOW_MAX_FANOUT"):
+    with pytest.raises(Exception, match="CIRCT_FLOW_MAX_FANOUT was removed"):
         quiet(Session.resume, tmp_path / "o")
     monkeypatch.delenv("CIRCT_FLOW_MAX_FANOUT")
     # another circt-abc commit
@@ -712,7 +712,8 @@ def _set_by_attribute(s, name, value):
     setattr(node, leaf, value)
 
 
-@pytest.mark.parametrize("case", sorted(__import__("golden_cmdlines").CASES))
+@pytest.mark.parametrize("case", sorted(set(__import__("golden_cmdlines").CASES)
+                                         - set(__import__("golden_cmdlines").REFUSED)))
 def test_golden_command_lines_through_session_attributes(tmp_path, case, monkeypatch):
     """The golden command lines (recorded before the registry, from the
     legacy environment) come out of a session whose options were assigned as
@@ -734,7 +735,7 @@ def test_golden_command_lines_through_session_attributes(tmp_path, case, monkeyp
     (td / "flow.yaml").write_text(yaml.safe_dump(doc))
     s = Session(td / "flow.yaml", td / "out", circt_abc_opt="/BIN/circt-abc-opt",
                 circt_opt="/BIN/circt-opt", abc_bin="/BIN/abc", partitions=parts)
-    for name, v in options.legacy_to_settings(env).items():
+    for name, v in golden_cmdlines.scoped_form(options.legacy_to_settings(env)).items():
         _set_by_attribute(s, name, v)
     with redirect_stdout(io.StringIO()):
         cmds = golden_cmdlines.stage_commands(s.cfg)
@@ -1019,6 +1020,8 @@ def test_scoped_commands_through_the_session_equal_the_legacy_options(flow, tmp_
     import golden_cmdlines
     from circt_flow import scoping
     from contextlib import redirect_stderr
+    # the legacy dotted forms were translated up to release 13 (refused since)
+    monkeypatch.setattr(options, "CURRENT_RELEASE", options.LEGACY_ENV_REMOVED_IN - 1)
     outs = {}
     for form in ("legacy", "scoped"):
         (tmp_path / form).mkdir()

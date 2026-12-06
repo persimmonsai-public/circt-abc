@@ -104,20 +104,44 @@ on every retimed module, with a control that must FAIL).
 Early. ibex runs end to end on ASAP7; CVA6 manifests and an ASAP7 baseline
 against ORFS's own synthesis are next.
 
-## Unreleased: register retiming
+## Changes in this release
 
-Off by default; with `syn.retime.enable` off the stages build the commands
-of release 13 and give its netlist (ibex on ASAP7: the same netlist).
+Release 14: register retiming, and the removal of the legacy environment
+variables announced in releases 11 to 13. A design that mapped under
+release 13 with its options set through `--set`, a flow config's
+`options:` or sections, or a pack's `flow.options:` gets the same commands
+and netlist; retiming is off by default (ibex on ASAP7: the same netlist).
 
-* `syn.retime.enable: true` moves registers through the bit-blasted logic
-  right before `register-mapper` (`retime-registers`, Leiserson-Saxe),
-  so a block written as "logic, then N output registers" gets its
-  registers spread into the logic. Port latency is unchanged. Register
-  classes by clock, async reset and enable (hold muxes and folded sync
-  resets move as a group); reset and initial values of moved registers
-  are justified, else the class only moves forward. `syn.retime.mode`:
-  `target` (the clock period, through a per-level delay from the library)
-  or `min_period`. See [doc/retiming.md](doc/retiming.md).
+* Removed, as announced: the legacy `CIRCT_FLOW_*` / `CIRCT_VT_*` option
+  variables (`options.LEGACY_ENV_REMOVED_IN` = 14). One that is set is an
+  error naming the option that replaces it; `python3 -m circt_flow options
+  --legacy` prints the table, and the "replaces" column of doc/options.md
+  has it per option. Also refused now:
+  * a tech pack's `flow.env:` section (use `flow.options:`);
+  * the legacy dotted forms of the scoped commands,
+    `syn.clock_gating.data_gate`, `syn.adders.prefix2.*` and
+    `syn.adders.cells2.*` (use `syn.scoped` `gate_register` / `map_adders`,
+    doc/scripting.md);
+  * `CIRCT_FLOW_LADDER_SUBMIT` / `_CANCEL` (use `--set run.ladder.submit=...`
+    / `run.ladder.cancel`).
+
+  The variables the flow exports to a pack's P&R command or a ladder rung
+  (`CIRCT_FLOW_WIRE_RC`, `CIRCT_FLOW_LADDER_VALUE`, ...) are unchanged.
+  settings.json no longer has `legacy_env_used`, and session.json's input
+  record no longer has `legacy_env` (an old record's is ignored on resume).
+* Register retiming (off by default). `syn.retime.enable: true` moves
+  registers through the bit-blasted logic right before `register-mapper`
+  (`retime-registers`, Leiserson-Saxe), so a block written as "logic, then
+  N output registers" gets its registers spread into the logic. Port
+  latency is unchanged.
+  * Registers move in classes by clock, async reset and enable (hold muxes
+    and folded sync resets move as a group).
+  * Reset and initial values of moved registers are justified; a class
+    that cannot be justified only moves forward.
+  * `syn.retime.mode`: `target` (the clock period, through a per-level
+    delay from the library) or `min_period`.
+
+  See [doc/retiming.md](doc/retiming.md).
 * `syn.retime.verify: true` proves each retimed module
   (`scripts/verify/seq_equiv.py`: witness outputs make the property
   k-inductive) and fails the stage otherwise.
@@ -129,7 +153,7 @@ of release 13 and give its netlist (ibex on ASAP7: the same netlist).
   -214 ps to -6 ps setup slack. Details in circt-abc-ip-lib's
   doc/retiming.md.
 
-## Changes in this release
+## Changes in release 13
 
 Release 13. A design that mapped under release 12 gets the same commands
 and netlist, except where one of the two fixes below applies.

@@ -33,25 +33,28 @@ def _clean_env(monkeypatch):
 
 # ---------------------------------------------------------------- (1) golden
 
-def _record(attributes):
+def _record():
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
-        return golden_cmdlines.record(SCRIPTS, attributes)
+        return golden_cmdlines.record(SCRIPTS)
 
 
-def test_golden_command_lines_from_legacy_environment():
+def test_golden_command_lines_from_options():
+    """The command lines recorded with the pre-registry code (from the
+    legacy variables) come from the same settings given as options."""
     want = json.loads((HERE / "data" / "golden_cmdlines.json").read_text())
-    got = _record(False)
+    want = {k: v for k, v in want.items() if k not in golden_cmdlines.REFUSED}
+    got = _record()
     assert sorted(got) == sorted(want)
     for case in want:
         assert got[case] == want[case], case
 
 
-def test_golden_command_lines_from_dotted_settings():
-    want = json.loads((HERE / "data" / "golden_cmdlines.json").read_text())
-    got = _record(True)
-    for case in want:
-        assert got[case] == want[case], case
+@pytest.mark.parametrize("case", sorted(golden_cmdlines.REFUSED))
+def test_golden_cases_refused_from_release_14(case):
+    with pytest.raises(options.OptionError, match=golden_cmdlines.REFUSED[case]):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            golden_cmdlines.record(SCRIPTS, only=[case])
 
 
 # ---------------------------------------------------------------- (2) legacy names
@@ -70,19 +73,21 @@ def _sample(o):
     return _SAMPLE[o.type]
 
 
-def test_every_legacy_name_maps_to_its_attribute_and_back():
+def test_every_removed_variable_is_refused_and_still_translates():
+    """Release 14: a removed legacy variable in the environment is an error
+    naming the option that replaces it (or the scoped form); the table still
+    translates an old environment (legacy_to_settings, for migration)."""
     lm = options.legacy_map()
-    assert lm, "no legacy names"
+    assert lm, "no removed names"
     for var, names in lm.items():
         for name in names:
             o = options.registry()[name]
             text = _sample(o)
-            v = o.legacy(text, var)
+            v = options.legacy_to_settings({var: text})[name]
             assert v is not None, var
-            assert o.to_legacy(v) == text, (var, name, v)
-            s = options.resolve(env={var: text}, names=[name], warn=False)
-            assert s[name] == v and s.source(name) == "env"
-            assert options.legacy_to_settings({var: text})[name] == v
+        with pytest.raises(options.OptionError, match=f"{var} was removed in release "
+                                                      f"{options.LEGACY_ENV_REMOVED_IN}"):
+            options.resolve(env={var: text}, names=list(names))
 
 
 def test_every_flow_variable_in_the_tree_is_covered():
@@ -104,17 +109,15 @@ def test_every_flow_variable_in_the_tree_is_covered():
 
 
 def test_legacy_modes():
-    reg = options.registry()
-    assert reg["syn.clock_gating.enable"].legacy("1", "X") is False      # NO_CLOCK_GATING=1
-    assert reg["syn.clock_gating.bit_level"].legacy("0", "X") is False
-    # a shift_select flag at 0 leaves the flow.yaml key alone, as before
-    s = options.resolve(recipe={"syn.shifters.direct_decode": True},
-                        env={"CIRCT_FLOW_SHIFT_SELECT_DIRECT": "0"}, warn=False)
-    assert s["syn.shifters.direct_decode"] is True and s.source(
-        "syn.shifters.direct_decode") == "recipe"
-    # empty is unset
-    s = options.resolve(env={"CIRCT_FLOW_ADDER_CELLS": ""}, warn=False)
-    assert s["syn.adders.cells.min_width"] is None
+    """How legacy_to_settings reads an old value (the table keeps the modes)."""
+    t = options.legacy_to_settings
+    assert t({"CIRCT_FLOW_NO_CLOCK_GATING": "1"}) == {"syn.clock_gating.enable": False}
+    assert t({"CIRCT_FLOW_CG_BITLEVEL": "0"}) == {"syn.clock_gating.bit_level": False}
+    # a shift_select flag at 0 left the flow.yaml key alone
+    assert t({"CIRCT_FLOW_SHIFT_SELECT_DIRECT": "0"}) == {}
+    # empty is unset, except the adder arch (an empty arch)
+    assert t({"CIRCT_FLOW_ADDER_CELLS": ""}) == {}
+    assert t({"CIRCT_FLOW_ADDER_ARCH": ""}) == {"syn.adders.arch": ""}
 
 
 def test_precedence():
@@ -123,23 +126,18 @@ def test_precedence():
     s = options.resolve(recipe=rec, techpack=pack, env={}, warn=False)
     assert s["syn.adders.cells.min_width"] == 14 and s.source("syn.adders.cells.min_width") == "recipe"
     assert s["syn.fanout.max"] == 12 and s.source("syn.fanout.max") == "techpack"
-    s = options.resolve(recipe=rec, techpack=pack, env={"CIRCT_FLOW_ADDER_CELLS": "15"},
-                        warn=False)
-    assert s["syn.adders.cells.min_width"] == 15 and s.source("syn.adders.cells.min_width") == "env"
-    s = options.resolve(argument={"syn.adders.cells.min_width": 17}, recipe=rec,
-                        env={"CIRCT_FLOW_ADDER_CELLS": "15"}, warn=False)
+    s = options.resolve(argument={"syn.adders.cells.min_width": 17}, recipe=rec, env={}, warn=False)
     assert s["syn.adders.cells.min_width"] == 17 and s.source("syn.adders.cells.min_width") == "argument"
     assert s["syn.fanout.max"] is None and s.source("syn.fanout.max") == "default"
 
 
-def test_legacy_warning_names_attribute_and_removal_release(capsys):
-    options._WARNED.discard("CIRCT_FLOW_MAX_FANOUT")
-    options.resolve(env={"CIRCT_FLOW_MAX_FANOUT": "6"})
-    options.resolve(env={"CIRCT_FLOW_MAX_FANOUT": "6"})
-    err = capsys.readouterr().err
-    assert err.count("CIRCT_FLOW_MAX_FANOUT") == 1          # warned once
-    assert "syn.fanout.max" in err
-    assert f"release {options.LEGACY_ENV_REMOVED_IN}" in err
+def test_removed_variable_names_attribute_and_release():
+    with pytest.raises(options.OptionError, match=r"CIRCT_FLOW_MAX_FANOUT was removed in release "
+                                                  rf"{options.LEGACY_ENV_REMOVED_IN}: use syn.fanout.max"):
+        options.resolve(env={"CIRCT_FLOW_MAX_FANOUT": "6"})
+    # a legacy form of a scoped command: the scoped form is recommended
+    with pytest.raises(options.OptionError, match="use syn.scoped map_adders"):
+        options.resolve(env={"CIRCT_FLOW_PREFIX2_ADDERS": "56"})
 
 
 # ---------------------------------------------------------------- (3) strict
@@ -147,14 +145,14 @@ def test_legacy_warning_names_attribute_and_removal_release(capsys):
 def test_strict_refuses_legacy_and_unknown_names():
     with pytest.raises(options.OptionError, match="syn.adders.cells.min_width"):
         options.resolve(env={"CIRCT_FLOW_ADDER_CELLS": "14"}, strict=True)
-    with pytest.raises(options.OptionError, match="CIRCT_FLOW_ADDER_CELS.*did you mean"):
+    with pytest.raises(options.OptionError, match="--strict: unknown environment variable CIRCT_FLOW_ADDER_CELS"):
         options.resolve(env={"CIRCT_FLOW_ADDER_CELS": "14"}, strict=True)
     with pytest.raises(options.OptionError, match="CIRCT_VT_FLOP_CAPP"):
         options.resolve(env={"CIRCT_VT_FLOP_CAPP": "L"}, strict=True)
     # the variables the flow exports, and non-flow names, are allowed
     s = options.resolve(env={"CIRCT_FLOW_RUNG_DIR": "/x", "CIRCT_FLOW_WIRE_RC_TT": "/y",
                              "HOME": "/h"}, strict=True)
-    assert s.strict and not s.legacy_used
+    assert s.strict
     s = options.resolve(argument={"syn.fanout.max": 4}, env={}, strict=True)
     assert s["syn.fanout.max"] == 4
 
@@ -251,7 +249,6 @@ def _flow(tmp_path, extra=None):
 
 
 def test_settings_json_round_trip(tmp_path, monkeypatch):
-    monkeypatch.setenv("CIRCT_FLOW_PREFIX2_ADDERS", "56")
     flow = _flow(tmp_path, {"options": {"syn.adders.cells.min_width": 14},
                             "shift_select": {"early": True, "direct_decode": True,
                                              "select_max_fanout": 8},
@@ -260,16 +257,14 @@ def test_settings_json_round_trip(tmp_path, monkeypatch):
     S = cfg.settings
     assert S.source("syn.fanout.max") == "argument"
     assert S.source("syn.adders.cells.min_width") == "recipe"
-    assert S.source("syn.adders.prefix2.min_width") == "env"
     assert S["syn.shifters.select_max_fanout"] == 8
     assert S["syn.vt_swap.recover_order"] == "leak"
     path = provenance_settings.write(cfg, "test")
     rec = provenance_settings.read(path)
     assert rec["options"]["syn.fanout.max"] == {"value": 12, "source": "argument"}
-    assert rec["legacy_env_used"] == {"CIRCT_FLOW_PREFIX2_ADDERS": "56"}
+    assert "legacy_env_used" not in rec
     assert set(rec["options"]) == set(options.registry())
-    # replay: the record's options as arguments, no environment, same values
-    monkeypatch.delenv("CIRCT_FLOW_PREFIX2_ADDERS")
+    # replay: the record's options as arguments, same values
     d2 = tmp_path / "replay"
     d2.mkdir()
     cfg2 = FlowConfig.load(_flow(d2), tmp_path / "out2",
@@ -299,8 +294,8 @@ def test_cli_lists_options_and_strict(tmp_path, capsys, monkeypatch):
     assert "syn.adders.prefix2.boundary" in out and "CIRCT_FLOW_PREFIX2_BOUNDARY" in out
     monkeypatch.setenv("CIRCT_FLOW_ADDER_CELLS", "14")
     flow = _flow(tmp_path)
-    rc = cli.main([str(flow), str(tmp_path / "o"), "--strict"])
-    assert rc == 1 and "--strict" in capsys.readouterr().err
+    rc = cli.main([str(flow), str(tmp_path / "o")])
+    assert rc == 1 and "CIRCT_FLOW_ADDER_CELLS was removed" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------- (7) doc
@@ -364,12 +359,11 @@ def test_options_mapping_reaches_a_section_key(tmp_path):
 
 
 def test_tech_pack_defaults(tmp_path, mv_pack, monkeypatch):
-    """A pack's flow.env (legacy names) and flow.options are techpack-level
-    defaults: the flow.yaml and the legacy variable win over them; an
-    unknown name in flow.env is an error."""
+    """A pack's flow.options are techpack-level defaults (the flow.yaml wins);
+    its flow.env (legacy names) was removed in release 14 and is refused,
+    naming the options to set instead."""
     text = mv_pack.read_text().replace(
-        "default_rail: HI", "flow:\n  env: {CIRCT_FLOW_ADDER_CELLS: '14', "
-        "CIRCT_FLOW_NO_CLOCK_GATING: '1'}\n  options: {syn.fanout.max: 7}\n"
+        "default_rail: HI", "flow:\n  options: {syn.fanout.max: 7, syn.adders.cells.min_width: 14}\n"
         "default_rail: HI")
     pack = tmp_path / "p.yaml"
     pack.write_text(text)
@@ -378,13 +372,13 @@ def test_tech_pack_defaults(tmp_path, mv_pack, monkeypatch):
                     f"pdk: {{profile: {pack}}}\noptions: {{syn.fanout.max: 5}}\n")
     S = FlowConfig.load(flow, tmp_path / "o").settings
     assert (S["syn.adders.cells.min_width"], S.source("syn.adders.cells.min_width")) == (14, "techpack")
-    assert S["syn.clock_gating.enable"] is False
     assert (S["syn.fanout.max"], S.source("syn.fanout.max")) == (5, "recipe")
-    monkeypatch.setenv("CIRCT_FLOW_ADDER_CELLS", "12")
-    S = FlowConfig.load(flow, tmp_path / "o").settings
-    assert (S["syn.adders.cells.min_width"], S.source("syn.adders.cells.min_width")) == (12, "env")
-    pack.write_text(text.replace("CIRCT_FLOW_ADDER_CELLS:", "CIRCT_FLOW_ADDER_CELL:"))
-    with pytest.raises(options.OptionError, match="did you mean"):
+    pack.write_text(mv_pack.read_text().replace(
+        "default_rail: HI", "flow:\n  env: {CIRCT_FLOW_ADDER_CELLS: '14', CIRCT_FLOW_NO_CLOCK_GATING: '1'}\n"
+        "default_rail: HI"))
+    with pytest.raises(options.OptionError, match=r"flow.env .* was removed in release 14: use "
+                                                  r"flow.options: with syn.adders.cells.min_width, "
+                                                  r"syn.clock_gating.enable"):
         FlowConfig.load(flow, tmp_path / "o")
 
 
@@ -518,6 +512,13 @@ def test_every_option_set_is_applied_or_refused(tmp_path, name):
     change. Nothing may be recorded as set and then ignored."""
     if name in _APPLIED_ELSEWHERE:
         pytest.skip(_APPLIED_ELSEWHERE[name])
+    from circt_flow import scoping
+    if name in scoping.LEGACY_OPTIONS:
+        # a legacy form of a scoped command: refused from release 14 on
+        with pytest.raises(options.OptionError, match="legacy form|no effect without"):
+            options.resolve(recipe={**dict(options.registry()[name].requires),
+                                    name: _value_for(options.registry()[name], tmp_path)})
+        return
     assert _applied_or_refused(name, tmp_path) in ("applied", "refused")
 
 
@@ -600,17 +601,13 @@ def test_slow_cell_ratio_reaches_the_filter(monkeypatch):
 
 # ---------------------------------------------------------------- edge cases
 
-def test_empty_adder_arch_keeps_its_old_meaning():
-    s = options.resolve(env={"CIRCT_FLOW_ADDER_ARCH": ""}, warn=False)
-    assert s["syn.adders.arch"] == "" and s.source("syn.adders.arch") == "env"
-
-
 @pytest.mark.parametrize("var,text", [("CIRCT_FLOW_MAX_FANOUT", " 4"), ("CIRCT_FLOW_MAX_FANOUT", "08"),
                                       ("CIRCT_FLOW_SHIFT_SELECT_WIDE", " 1"),
                                       ("CIRCT_FLOW_MUL_CELLS", "1 ")])
 def test_legacy_blank_or_leading_zero_is_refused(var, text):
+    """legacy_to_settings reads values as strictly as the shim did."""
     with pytest.raises(options.OptionError, match="blank|leading zero"):
-        options.resolve(env={var: text}, warn=False)
+        options.legacy_to_settings({var: text})
 
 
 def test_sklansky_spelling_accepted():
@@ -635,17 +632,6 @@ def test_recipe_errors_name_the_file(tmp_path):
     f = _flow(tmp_path, {"options": {"syn.fanout.max": "abc"}})
     with pytest.raises(options.OptionError, match=re.escape(str(f))):
         FlowConfig.load(f, tmp_path / "o")
-
-
-def test_strict_refuses_a_pack_flow_env(tmp_path, mv_pack):
-    text = mv_pack.read_text().replace(
-        "default_rail: HI", "flow:\n  env: {CIRCT_FLOW_ADDER_CELLS: '14'}\ndefault_rail: HI")
-    pack = tmp_path / "p.yaml"
-    pack.write_text(text)
-    flow = tmp_path / "flow.yaml"
-    flow.write_text(f"design: {{top_module: top, clock_period_ps: 1000}}\npdk: {{profile: {pack}}}\n")
-    with pytest.raises(options.OptionError, match="--strict.*flow.env"):
-        FlowConfig.load(flow, tmp_path / "o", strict=True)
 
 
 def test_settings_record_has_recipe_hashes_and_root_free_diff(tmp_path):

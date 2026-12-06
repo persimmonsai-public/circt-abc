@@ -54,19 +54,17 @@ def test_swap_tcl_takes_the_resolved_cap(monkeypatch, tmp_path):
 
 
 def test_flop_cap_option_sources():
-    """syn.vt_swap.flop_cap / post.flop_cap: the recipe key; the legacy
-    variable over it (transition); an argument over both."""
+    """syn.vt_swap.flop_cap / post.flop_cap: the recipe key; an argument
+    over it; the removed CIRCT_VT_FLOP_CAP is refused."""
     from circt_flow import options
     rec = options.from_yaml_sections({"vt_swap": {"flop_cap": "L"},
                                       "pnr": {"post_layout": {"flop_cap": "S"}}})
     s = options.resolve(recipe=rec, env={}, warn=False)
     assert (s["syn.vt_swap.flop_cap"], s["post.flop_cap"]) == ("L", "S")
-    s = options.resolve(recipe=rec, env={"CIRCT_VT_FLOP_CAP": "Q"}, warn=False)
-    assert (s["syn.vt_swap.flop_cap"], s["post.flop_cap"]) == ("Q", "Q")
-    assert s.source("post.flop_cap") == "env"
-    s = options.resolve(argument={"post.flop_cap": "Z"}, recipe=rec,
-                        env={"CIRCT_VT_FLOP_CAP": "Q"}, warn=False)
-    assert s["post.flop_cap"] == "Z" and s["syn.vt_swap.flop_cap"] == "Q"
+    with pytest.raises(options.OptionError, match="CIRCT_VT_FLOP_CAP was removed"):
+        options.resolve(recipe=rec, env={"CIRCT_VT_FLOP_CAP": "Q"}, warn=False)
+    s = options.resolve(argument={"post.flop_cap": "Z"}, recipe=rec, warn=False)
+    assert s["post.flop_cap"] == "Z" and s["syn.vt_swap.flop_cap"] == "L"
 
 
 def test_recover_opts_blk():
