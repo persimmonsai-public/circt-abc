@@ -286,6 +286,39 @@ class db_syn_post_map_sweep:
     stubs: str
     """comma list of blackbox stub files for the sweep's read"""
 
+class db_syn_retime:
+    """namespace syn.retime"""
+    datapath: bool
+    """lower arithmetic as compressor trees before bit-blasting"""
+    dont_touch: str
+    """regex: registers whose (inlined) name matches never move"""
+    enable: bool
+    """move registers through bit-blasted logic to balance logic depth (Leiserson-Saxe), before register-mapper; changes the netlist's registers"""
+    enables: bool
+    """recognise hold-mux enables (and folded sync resets) as register classes; off, an enabled register's self-loop keeps it in place"""
+    max_reg_growth: float
+    """largest register count of a class after retiming as a multiple of before (0: no limit); a longer period is used to stay under it"""
+    mode: str
+    """target: the clock period (falling back to the shortest when it cannot be met); min_period: the shortest period whatever the clock"""
+    modules: str
+    """modules to retime, comma separated (default: the modules nothing instantiates); each is flattened and bit-blasted first"""
+    node_delay_ps: float
+    """delay of one and-inverter level (default: the library's NAND2 at fanout 3 x retime.LEVEL_FACTOR)"""
+    resets: str
+    """none: leave registers with an async reset in place; async: retime them too (reset values of backward moves are justified, else forward moves only)"""
+    target_ps: float
+    """period to retime for (default design.clock_period_ps)"""
+    verify: bool
+    """prove the retimed IR sequentially equivalent to the same IR inlined and bit-blasted but not retimed (scripts/verify/seq_equiv.py with witness ports; ABC bmc + k-induction, dprove, pdr) and fail the stage otherwise"""
+    verify_clock: str
+    """clock port for syn.retime.verify (default the design's clock_port, else clk)"""
+    verify_lowering: bool
+    """syn.retime.verify also proves the IR before retiming equivalent to its inlined, bit-blasted form (the lowering, not the moves; arithmetic makes this SAT-hard, e.g. multipliers against compressor trees)"""
+    verify_resets: str
+    """reset ports asserted in the first cycle of syn.retime.verify, NAME=ACTIVE, comma separated"""
+    verify_skip: int
+    """cycles syn.retime.verify does not compare (default 1 with a reset, else 0)"""
+
 class db_syn_shifters:
     """namespace syn.shifters"""
     barrel: bool
@@ -535,6 +568,7 @@ class db_syn:
     multipliers: db_syn_multipliers
     mux: db_syn_mux
     post_map_sweep: db_syn_post_map_sweep
+    retime: db_syn_retime
     shifters: db_syn_shifters
     sta: db_syn_sta
     vt_swap: db_syn_vt_swap

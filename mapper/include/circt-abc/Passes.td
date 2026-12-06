@@ -1159,6 +1159,47 @@ def NarrowArrayRegisters : Pass<"narrow-array-registers", "hw::HWModuleOp"> {
   let dependentDialects = ["hw::HWDialect", "comb::CombDialect", "seq::SeqDialect"];
 }
 
+def RetimeRegisters : Pass<"retime-registers", "mlir::ModuleOp"> {
+  let summary = "Move seq.firreg registers through bit-blasted logic to "
+                "balance logic depth (Leiserson-Saxe retiming)";
+  let description = [{
+    Runs on plain `seq.firreg`s before register-mapper (after
+    register-legalize and clock-gate-inference). For each scope module
+    (`modules`, by default the modules nothing instantiates) it inlines the
+    child instances, recognises hold-mux enables (and sync resets folded
+    by register-legalize) as register classes, splits registers into bits
+    and lowers the logic to an and-inverter graph, then retimes each class
+    (same clock, enable and async reset) with the host's lag pinned to 0,
+    so port latency is unchanged. Registers with an inner symbol, a preset
+    or a name matching `dont-touch` stay put. Reset values of registers
+    moved backward are justified from a stationary history of the original
+    circuit; when none is found the class is retimed forward only. The
+    logic is converted back to comb afterwards. See
+    RetimeRegistersPass.cpp. OFF in the flow by default
+    (`syn.retime.enable`).
+  }];
+  let constructor = "circt_abc::createRetimeRegistersPass()";
+  let options = [
+    ListOption<"modules", "modules", "std::string", "Modules to retime">,
+    Option<"inlineChildren", "inline", "bool", "true", "Inline child instances">,
+    Option<"mode", "mode", "std::string", "\"min-period\"", "min-period | target | none">,
+    Option<"targetPs", "target-ps", "double", "0", "Clock period for mode=target">,
+    Option<"nodeDelayPs", "node-delay-ps", "double", "20", "Delay of one AND level">,
+    Option<"flopOverheadPs", "flop-overhead-ps", "double", "0", "clk->Q plus setup">,
+    Option<"useDatapath", "use-datapath", "bool", "true", "Compressor trees before bit-blasting">,
+    Option<"allowResets", "resets", "std::string", "\"async\"", "none | async">,
+    Option<"recognizeEnables", "enables", "bool", "true", "Hold-mux enables as classes">,
+    Option<"emitInit", "emit-init", "bool", "false", "Preset values for equivalence checks">,
+    Option<"witness", "witness", "bool", "false", "Witness ports rtw_<reg> for equivalence checks">,
+    Option<"maxRegGrowth", "max-reg-growth", "double", "0", "Register growth limit per class">,
+    Option<"dontTouch", "dont-touch", "std::string", "\"\"", "Regex of fixed registers">,
+    Option<"reportPath", "report", "std::string", "\"\"", "JSON report file">,
+    Option<"seed", "seed", "unsigned", "1", "Justification search seed">,
+  ];
+  let dependentDialects = ["hw::HWDialect", "comb::CombDialect",
+                           "seq::SeqDialect", "synth::SynthDialect"];
+}
+
 def DedupRegisters : Pass<"dedup-registers", "hw::HWModuleOp"> {
   let summary = "Merge exact-duplicate seq.firreg replicas (identical "
                 "next/clock/reset modulo self-reference) -- OFF by default, "

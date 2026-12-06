@@ -18,6 +18,7 @@ add_mlir_library(CirctAbcRegisterMapper
   LowerFirMemPass.cpp
   RegisterMapperPass.cpp
   RemoveDeadRegistersPass.cpp
+  RetimeRegistersPass.cpp
 
   DEPENDS
   CirctAbcPassesIncGen
@@ -28,7 +29,16 @@ add_mlir_library(CirctAbcRegisterMapper
   MLIRSupport
   MLIRTransformUtils
   CIRCTHW
+  CIRCTHWTransforms
   CIRCTComb
   CIRCTSeq
   CirctAbcStructuralMapper
+  CIRCTCombToSynth
+  CIRCTSynthToComb
+  CIRCTCombToDatapath
+  CIRCTDatapathToComb
+  CIRCTDatapath
+  CIRCTSynth
+  CIRCTSynthTransforms
+  MLIRTransforms
 )

@@ -441,6 +441,12 @@ _APPLIED_ELSEWHERE = {
     "syn.library.dont_use_structural": "test_dont_use_structural_reaches_every_mapper_command",
     # read by the partitioned mapping stage in Python (the design decides which modules are shared; no tool command
     # carries them): shown to act in test_map_once.py::test_the_stage_maps_shared_modules_once_and_groups_the_rest
+    # run in Python after the structural command is built (retime.verify): shown to act in
+    # test_retime.py::test_verify_options_reach_the_equivalence_check
+    **{n: "test_retime.py::test_verify_options_reach_the_equivalence_check"
+       for n in ("syn.retime.verify", "syn.retime.verify_clock", "syn.retime.verify_resets",
+                 "syn.retime.verify_skip",
+                 "syn.retime.verify_lowering")},
     **{n: "test_map_once.py::test_the_stage_maps_shared_modules_once_and_groups_the_rest"
        for n in ("syn.abc.partition.map_once", "syn.abc.partition.map_once_min_instances",
                  "syn.abc.partition.map_cache", "syn.abc.partition.map_cache_verify")},
