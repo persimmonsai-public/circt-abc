@@ -35,8 +35,8 @@ flow:
   # abc_script_file: abc/recipe.abc
   # sv2v_docker_image: circt-abc
   # partitions: 1
-  # env:                        # the flow's CIRCT_FLOW_* pass knobs
-  #   CIRCT_FLOW_ADDER_ARCH: RIPPLE-CARRY
+  # options:                    # defaults for the flow's options (doc/options.md)
+  #   syn.adders.arch: RIPPLE-CARRY
 
 # Place and route, one of:
 #   orfs_platform_dir: orfs-platform   # an ORFS platform directory (config.mk,

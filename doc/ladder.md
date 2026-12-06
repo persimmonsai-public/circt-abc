@@ -329,9 +329,10 @@ submit: "sbatch --wait --job-name={name} --cpus-per-task=8 -o {log} --wrap {cmdq
 cancel: "scancel --name {name}"     # a name is unique to this run
 ```
 
-The environment variables `CIRCT_FLOW_LADDER_SUBMIT` and
-`CIRCT_FLOW_LADDER_CANCEL` override `submit` and `cancel` (and are checked like
-them), so the flow config can stay portable.
+The options `run.ladder.submit` and `run.ladder.cancel` (`--set`) override
+`submit` and `cancel` (and are checked like them), so the flow config can stay
+portable. (The environment variables `CIRCT_FLOW_LADDER_SUBMIT` /
+`_CANCEL` were removed in release 14.)
 
 A timeout applies to the user check only; the P&R jobs and the corner STA have none. A check that times out because rungs ran side by side (contention) is unverified, so the two modes give the same answer only when no check times out.
 

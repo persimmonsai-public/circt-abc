@@ -21,7 +21,7 @@ python3 -m circt_flow flow.yaml out --vt-swap --sta --set syn.fanout.max=12
 ```
 
 `run` and `shell` take `--set NAME=VALUE` (repeatable), `--settings SETTINGS_JSON` (replay a run's options),
-`--strict` (refuse legacy `CIRCT_FLOW_*` / `CIRCT_VT_*` variables), `--resume OUT_DIR`, and the command
+`--strict` (refuse unknown `CIRCT_FLOW_*` / `CIRCT_VT_*` variables), `--resume OUT_DIR`, and the command
 line's `--vt-swap`, `--sta`, `--abc-script-file PATH`. Run from `scripts/` or with `scripts/` on `PYTHONPATH`.
 
 A recipe script sees these globals: `s` (also `session`; when a flow.yaml and run directory, or `--resume`,
@@ -72,7 +72,7 @@ What is refused, and when:
   "the earliest stage that reads it", checked by a test against the configuration fields each option sets).
 
 Precedence is the flow's (doc/options.md): a script assignment is an argument and wins over the flow.yaml,
-the tech pack and (during the transition) a legacy environment variable.
+and the tech pack.
 
 A name that is both an option and a namespace (`syn.clock_gating`, `syn.multibit`, `post.recover`) reads as
 the namespace; its own value is `s.db["syn.clock_gating"]` (or `s.db.syn.clock_gating.get()`); assigning
@@ -152,8 +152,7 @@ s.write_settings("x.json")            # a record of the present settings, anywhe
 ```
 
 `Session.resume` compares what the stages done were made from (session.json `"inputs"`: the recipe files'
-sha256 — flow.yaml, tech pack, manifest, ABC script, mode SDCs —, the legacy `CIRCT_FLOW_*` / `CIRCT_VT_*`
-variables, the circt-abc commit) with the present ones and refuses a change (`allow_changed_inputs=True`, or
+sha256 — flow.yaml, tech pack, manifest, ABC script, mode SDCs —, the circt-abc commit) with the present ones and refuses a change (`allow_changed_inputs=True`, or
 `--allow-changed-inputs` with `--resume`: continued with a warning); a file given again under another path by a
 load argument is not compared. `Session.from_settings` of a record with hooks or `run_pass_replaced` warns that
 those are not replayed (the new session has the options, scoped settings and pipeline edits).
@@ -340,9 +339,8 @@ options:
     - {command: map_adders, targets: ["width:14-70"], values: {form: cells}}
 ```
 
-`examples/scripting/core_lv_legacy.py` is the same recipe with the legacy options
-(`syn.clock_gating.data_gate`, `syn.adders.cells2.*`): the same pass command and netlist, with deprecation
-warnings, refused under `--strict`.
+The same recipe through the legacy options (`syn.clock_gating.data_gate`, `syn.adders.cells2.*`) built the
+same pass command and netlist up to release 13; release 14 refuses them.
 
 Exploring before deciding:
 
@@ -369,14 +367,15 @@ s.gate_register(s.flops("nothing*"))
 
 | legacy form (option / variable) | translated to | status |
 |---|---|---|
-| `syn.clock_gating.data_gate` / `CIRCT_FLOW_DATA_GATE` = `[module/]reg@lo-hi[@zero\|xor],...` | `gate_register` entries (one per mode), targets as written | deprecated |
-| `syn.adders.prefix2.*` / `CIRCT_FLOW_PREFIX2_*` | `map_adders(form=prefix)` on `width:min-max` | deprecated |
-| `syn.adders.cells2.*` / `CIRCT_FLOW_ADDCH2_MIN/_MAX` | `map_adders(form=cells)` on `width:min-max` | deprecated |
+| `syn.clock_gating.data_gate` / `CIRCT_FLOW_DATA_GATE` = `[module/]reg@lo-hi[@zero\|xor],...` | `gate_register` entries (one per mode), targets as written | removed in release 14 |
+| `syn.adders.prefix2.*` / `CIRCT_FLOW_PREFIX2_*` | `map_adders(form=prefix)` on `width:min-max` | removed in release 14 |
+| `syn.adders.cells2.*` / `CIRCT_FLOW_ADDCH2_MIN/_MAX` | `map_adders(form=cells)` on `width:min-max` | removed in release 14 |
 | `syn.adders.prefix.*`, `syn.adders.cells.*` (first instances) | kept as global options (not deprecated) | unchanged |
 
-Same rule as the legacy environment variables: accepted with a warning that
-names the scoped form and the removal release, refused under `--strict` now
-and in every mode from release `options.LEGACY_ENV_REMOVED_IN` (14) on. The
+Removed in release 14 (`options.LEGACY_ENV_REMOVED_IN`), like the legacy
+environment variables: setting one is an error naming the scoped form. In
+releases 11 to 13 they were accepted with a warning, and the rest of this
+section describes how they were translated then. The
 translated entries are printed (`[circt_flow] legacy ... -> scoped ...`),
 checked like scoped ones and emitted at the
 same place in the same text, so a legacy run builds the same pass command as

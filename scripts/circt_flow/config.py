@@ -468,9 +468,9 @@ def check_top_keys(raw: dict, where) -> None:
 def resolve_settings(raw: dict, pack: dict, argument=None, env=None,
                      strict: bool = False, where: str = "flow.yaml",
                      pack_where: str = "tech pack"):
-    """The options of a run: `argument` ({name: value}), the legacy
-    variables of `env`, the flow.yaml `raw` (its `options:` mapping and its
-    sections), the pack's `flow:` defaults `pack`."""
+    """The options of a run: `argument` ({name: value}), the flow.yaml `raw`
+    (its `options:` mapping and its sections), the pack's `flow:` defaults
+    `pack`. `env` is checked for removed legacy variables (refused)."""
     from . import options
     recipe = options.from_yaml_sections(raw, str(where))
     mapped = options.from_mapping(raw.get("options"), f"{where}: options")
@@ -494,17 +494,12 @@ def resolve_settings(raw: dict, pack: dict, argument=None, env=None,
     for k, v in ((pack or {}).get("slow_cell_filter") or {}).items():
         techpack[f"syn.library.slow_cell_filter.{k}"] = v
     pe = (pack or {}).get("env") or {}
-    if pe and strict:
+    if pe:
+        names = sorted({n for v in pe for n in options.legacy_map().get(v, ())})
         raise options.OptionError(
-            f"--strict: {pack_where}: flow.env sets legacy variable(s) "
-            f"{', '.join(sorted(pe))}; use flow.options: with "
-            + ", ".join(sorted({n for v in pe for n in options.legacy_map().get(v, (v,))})))
-    for var in pe:
-        if var not in options.legacy_map():
-            raise options.OptionError(
-                f"{pack_where}: flow.env: {var} is not a legacy option variable"
-                f"{options.suggest_legacy(var)}")
-    techpack.update(options.legacy_to_settings(pe))
+            f"{pack_where}: flow.env (legacy variables {', '.join(sorted(pe))}) was removed "
+            f"in release {options.LEGACY_ENV_REMOVED_IN}: use flow.options:"
+            + (f" with {', '.join(names)}" if names else ""))
     techpack.update(options.from_mapping((pack or {}).get("options"),
                                          f"{pack_where}: flow.options"))
     s = options.resolve(argument=argument, recipe=recipe,

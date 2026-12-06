@@ -50,11 +50,11 @@ def _parser(prog: str, script: bool) -> argparse.ArgumentParser:
     ap.add_argument("--settings", metavar="SETTINGS_JSON",
                     help="the options of an earlier run's settings.json")
     ap.add_argument("--strict", action="store_true",
-                    help="refuse legacy CIRCT_FLOW_* / CIRCT_VT_* variables")
+                    help="refuse unknown CIRCT_FLOW_* / CIRCT_VT_* variables")
     ap.add_argument("--resume", metavar="OUT_DIR",
                     help="re-open a run directory a session wrote (instead of FLOW.yaml OUT_DIR)")
     ap.add_argument("--allow-changed-inputs", action="store_true",
-                    help="with --resume: continue although flow.yaml / tech pack / legacy variables / "
+                    help="with --resume: continue although flow.yaml / tech pack / "
                          "circt-abc commit changed since the stages done ran (warned)")
     ap.add_argument("--vt-swap", action="store_true", help="as the command line's --vt-swap")
     ap.add_argument("--sta", action="store_true", help="as the command line's --sta")

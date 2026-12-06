@@ -4,30 +4,22 @@ Every user-visible setting of the synthesis flow is declared here ONCE: its
 dotted name, type, default, unit, legal range or choices, a help line, what it
 binds to (a pass option of circt-abc-opt, a flow-stage parameter, a flow.yaml
 key read by that section's own parser, a tech-pack `flow:` default, a P&R
-setting) and the legacy environment variable it replaces.
+setting).
 
 Resolution (`resolve`), highest first:
 
     1. argument          (`--set name=value`, FlowConfig.load(settings=...))
-    2. env               legacy CIRCT_FLOW_* / CIRCT_VT_* variable (transition
-                         only: validated, warned once, recorded as "env";
-                         an error under --strict)
-    3. recipe            the flow.yaml: its `options:` mapping (dotted names)
+    2. recipe            the flow.yaml: its `options:` mapping (dotted names)
                          and the keys of its sections (vt_swap:, shift_select:,
                          pnr.post_layout:, ...)
-    4. techpack          the pack's `flow:` defaults (`flow.options:` dotted
-                         names, `flow.env:` legacy names, `flow.<section>`)
-    5. default           built in
+    3. techpack          the pack's `flow:` defaults (`flow.options:` dotted
+                         names, `flow.<section>`)
+    4. default           built in
 
-The legacy variable sits above the recipe because that is what it did before
-(the shift_select variables won over the flow.yaml keys, and a pack's flow.env
-default applied only where the environment left a variable unset): keeping
-that order is what keeps existing job scripts byte-identical.
-
-Deprecation: the legacy variables are accepted, with a warning, in the
-release that ships this module and in the releases before
-LEGACY_ENV_REMOVED_IN, and refused from LEGACY_ENV_REMOVED_IN on (see tests/test_options.py, which fails once the
-repository's release number reaches it while the shim still exists).
+The legacy CIRCT_FLOW_* / CIRCT_VT_* option variables (releases 11 to 13,
+ranked between argument and recipe) were removed in release 14
+(LEGACY_ENV_REMOVED_IN): one that is set, or a pack's `flow.env:`, is
+refused with the option that replaces it (REMOVED_ENV).
 
 Not options (left as they are, listed by `python3 -m circt_flow options
 --non-options`): tool and build locations (CIRCT_ABC_OPT, CIRCT_OPT, ABC_BIN,
@@ -47,17 +39,111 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
 # ---------------------------------------------------------------- schedule
 
 # The first public release with the registry is release 11. Legacy variables
-# are accepted with a warning in releases 11 to 13 and refused from release
-# 14 on (release 13 kept them one release longer than first planned).
+# were accepted with a warning in releases 11 to 13 and are refused from
+# release 14 on (release 13 kept them one release longer than first planned).
 FIRST_RELEASE_WITH_REGISTRY = 11
 LEGACY_ENV_REMOVED_IN = 14
 # The repository's current (last published) public release. The release
 # procedure bumps it with every public release (doc/options.md, "Release
 # procedure"); tests/test_options.py fails once it reaches
 # LEGACY_ENV_REMOVED_IN while any option still has a legacy variable.
-CURRENT_RELEASE = 13
+CURRENT_RELEASE = 14
 
 LEGACY_PREFIXES = ("CIRCT_FLOW_", "CIRCT_VT_")
+
+# The legacy environment variables of releases 11 to 13 and the options that
+# replaced them, with how a value was read (_legacy_value). From release 14
+# on, a set variable is refused naming its option (check_environment); the
+# table also serves migration (legacy_to_settings, `options --legacy`).
+REMOVED_ENV: Dict[str, Tuple[Tuple[str, ...], str]] = {
+    'CIRCT_FLOW_ADDCH2_MAX': (('syn.adders.cells2.max_width',), 'value'),
+    'CIRCT_FLOW_ADDCH2_MIN': (('syn.adders.cells2.min_width',), 'value'),
+    'CIRCT_FLOW_ADDER_ARCH': (('syn.adders.arch',), 'value'),
+    'CIRCT_FLOW_ADDER_CELLS': (('syn.adders.cells.min_width',), 'value'),
+    'CIRCT_FLOW_ADDER_CELLS_INCREMENTS': (('syn.adders.cells.increments',), 'on1'),
+    'CIRCT_FLOW_ADDER_CELLS_MAX': (('syn.adders.cells.max_width',), 'value'),
+    'CIRCT_FLOW_ADD_CARRY_IN': (('syn.adders.carry_in',), 'on1'),
+    'CIRCT_FLOW_BARREL_SHIFT': (('syn.shifters.barrel',), 'on1'),
+    'CIRCT_FLOW_CG_BITLEVEL': (('syn.clock_gating.bit_level',), 'on1'),
+    'CIRCT_FLOW_CG_SELECT_DC': (('syn.clock_gating.select_dont_care',), 'on1'),
+    'CIRCT_FLOW_DATA_GATE': (('syn.clock_gating.data_gate',), 'value'),
+    'CIRCT_FLOW_DEAD_OUTPUT_BITS': (('syn.cleanup.dead_output_bits',), 'on1'),
+    'CIRCT_FLOW_DEDUP_REGISTERS': (('syn.cleanup.dedup_registers',), 'on1'),
+    'CIRCT_FLOW_DEEPSYN_J': (('syn.abc.deepsyn_no_improve',), 'value'),
+    'CIRCT_FLOW_DEEPSYN_SEC': (('syn.abc.deepsyn_time_sec',), 'value'),
+    'CIRCT_FLOW_DP_IDS': (('syn.datapath.outline_ids',), 'value'),
+    'CIRCT_FLOW_DP_JSON': (('syn.datapath.annotate_json',), 'value'),
+    'CIRCT_FLOW_DP_OVERRIDES': (('syn.datapath.overrides',), 'value'),
+    'CIRCT_FLOW_FREE_DEAD_OUTPUTS': (('syn.abc.free_dead_outputs',), 'on1'),
+    'CIRCT_FLOW_GROUP_BY_DEPTH': (('syn.abc.partition.group_by_depth',), 'on1'),
+    'CIRCT_FLOW_GROUP_MAP': (('syn.abc.partition.group_map',), 'value'),
+    'CIRCT_FLOW_GROUP_SCRIPTS': (('syn.abc.partition.group_scripts',), 'value'),
+    'CIRCT_FLOW_INTERNALIZE_SELF_FED': (('syn.abc.internalize_self_fed',), 'on1'),
+    'CIRCT_FLOW_ISOLATE_EACH': (('syn.abc.partition.isolate_each',), 'on1'),
+    'CIRCT_FLOW_ISOLATE_SUBSTR': (('syn.abc.partition.isolate_substr',), 'value'),
+    'CIRCT_FLOW_LADDER_CANCEL': (('run.ladder.cancel',), 'value'),
+    'CIRCT_FLOW_LADDER_SUBMIT': (('run.ladder.submit',), 'value'),
+    'CIRCT_FLOW_LOCALIZE_RMW': (('syn.cleanup.localize_rmw',), 'on1'),
+    'CIRCT_FLOW_MAX_FANOUT': (('syn.fanout.max',), 'value'),
+    'CIRCT_FLOW_MUL_CELLS': (('syn.multipliers.cells',), 'on1'),
+    'CIRCT_FLOW_MUL_CELLS_CELL_STAGES': (('syn.multipliers.cell_stages',), 'value'),
+    'CIRCT_FLOW_MUL_CELLS_FLATTEN': (('syn.multipliers.flatten_adds',), 'on1'),
+    'CIRCT_FLOW_MUL_CELLS_FLATTEN_GATED': (('syn.multipliers.flatten_gated',), 'on1'),
+    'CIRCT_FLOW_MUL_CELLS_GATES': (('syn.multipliers.gate_compressors',), 'on1'),
+    'CIRCT_FLOW_MUL_CELLS_MAPFINAL': (('syn.multipliers.map_final_adder',), 'on1'),
+    'CIRCT_FLOW_MUL_CELLS_MAPFINAL_MINW': (('syn.multipliers.map_final_min_width',), 'value'),
+    'CIRCT_FLOW_MUL_CELLS_MERGE': (('syn.multipliers.merge_adds',), 'on1'),
+    'CIRCT_FLOW_MUL_CELLS_MIN_WIDTH': (('syn.multipliers.min_width',), 'value'),
+    'CIRCT_FLOW_MUL_CELLS_NANDPP': (('syn.multipliers.nand_pp',), 'on1'),
+    'CIRCT_FLOW_MUL_CELLS_PREFIX': (('syn.multipliers.prefix_final_adder',), 'on1'),
+    'CIRCT_FLOW_MUL_CELLS_TREE': (('syn.multipliers.tree',), 'value'),
+    'CIRCT_FLOW_NARROW_EXT_MUL': (('syn.cleanup.narrow_ext_mul',), 'on1'),
+    'CIRCT_FLOW_NARROW_MUX': (('syn.cleanup.narrow_mux',), 'on1'),
+    'CIRCT_FLOW_NARROW_SPARSE_SHIFT': (('syn.cleanup.narrow_sparse_shift',), 'on1'),
+    'CIRCT_FLOW_NARROW_WHOLE_VALUE_READS': (('syn.cleanup.narrow_whole_value_reads',), 'on1'),
+    'CIRCT_FLOW_NCRB_AGGREGATES': (('syn.cleanup.ncrb_aggregates',), 'on1'),
+    'CIRCT_FLOW_NCRB_MULTI_INSTANCE': (('syn.cleanup.ncrb_multi_instance',), 'on1'),
+    'CIRCT_FLOW_NCRB_UNRESET_HOLDS': (('syn.cleanup.ncrb_unreset_holds',), 'on1'),
+    'CIRCT_FLOW_NF_RELAX': (('syn.abc.nf_relax',), 'value'),
+    'CIRCT_FLOW_NO_CLOCK_GATING': (('syn.clock_gating.enable',), 'invert'),
+    'CIRCT_FLOW_OUTLINE_AFTER_FLATTEN': (('syn.outline_after_flatten',), 'on1'),
+    'CIRCT_FLOW_OUTLINE_DATAPATH': (('syn.datapath.outline',), 'on1'),
+    'CIRCT_FLOW_POST_MAP_SWEEP': (('syn.post_map_sweep.enable',), 'on1'),
+    'CIRCT_FLOW_PREFIX2_ADDERS': (('syn.adders.prefix2.min_width',), 'value'),
+    'CIRCT_FLOW_PREFIX2_ARCH': (('syn.adders.prefix2.arch',), 'value'),
+    'CIRCT_FLOW_PREFIX2_BOUNDARY': (('syn.adders.prefix2.boundary',), 'value'),
+    'CIRCT_FLOW_PREFIX2_ISOLATE': (('syn.adders.prefix2.isolate_inputs',), 'on1'),
+    'CIRCT_FLOW_PREFIX2_MAX_WIDTH': (('syn.adders.prefix2.max_width',), 'value'),
+    'CIRCT_FLOW_PREFIX_ADDERS': (('syn.adders.prefix.min_width',), 'value'),
+    'CIRCT_FLOW_PREFIX_ARCH': (('syn.adders.prefix.arch',), 'value'),
+    'CIRCT_FLOW_PREFIX_MAX_WIDTH': (('syn.adders.prefix.max_width',), 'value'),
+    'CIRCT_FLOW_PRIORITY_DECODE': (('syn.mux.priority_decode',), 'on1'),
+    'CIRCT_FLOW_PRIORITY_MIN_WIDTH': (('syn.mux.priority_min_width',), 'value'),
+    'CIRCT_FLOW_PRUNE_ANY_MODULE': (('syn.cleanup.prune_any_module',), 'on1'),
+    'CIRCT_FLOW_PRUNE_CONST_OUTPUTS': (('syn.cleanup.prune_const_outputs',), 'on1'),
+    'CIRCT_FLOW_PRUNE_OUTPUT_FIELDS': (('syn.cleanup.prune_output_fields',), 'on1'),
+    'CIRCT_FLOW_PRUNE_RESIDUAL_OUTPUTS': (('syn.cleanup.prune_residual_outputs',), 'on1'),
+    'CIRCT_FLOW_RCP_SEQUENTIAL': (('syn.cleanup.rcp_sequential',), 'on1'),
+    'CIRCT_FLOW_SELECT_PREFIX_OR': (('syn.mux.select_prefix_or',), 'on1'),
+    'CIRCT_FLOW_SHIFT_SELECT': (('syn.shifters.late',), 'on1_or'),
+    'CIRCT_FLOW_SHIFT_SELECT_DIRECT': (('syn.shifters.direct_decode',), 'on1_or'),
+    'CIRCT_FLOW_SHIFT_SELECT_DONTCARE': (('syn.shifters.default_dont_care',), 'on1_or'),
+    'CIRCT_FLOW_SHIFT_SELECT_DUPFO': (('syn.shifters.select_dup_fanout',), 'value'),
+    'CIRCT_FLOW_SHIFT_SELECT_EARLY': (('syn.shifters.early',), 'on1_or'),
+    'CIRCT_FLOW_SHIFT_SELECT_L2ALIGNED': (('syn.shifters.l2_range_aligned',), 'on1_or'),
+    'CIRCT_FLOW_SHIFT_SELECT_L2COMPOSE': (('syn.shifters.l2_range_compose',), 'on1_or'),
+    'CIRCT_FLOW_SHIFT_SELECT_L2GATE': (('syn.shifters.l2_range_gate',), 'value'),
+    'CIRCT_FLOW_SHIFT_SELECT_MAXFO': (('syn.shifters.select_max_fanout',), 'value'),
+    'CIRCT_FLOW_SHIFT_SELECT_MIN_ARMS': (('syn.shifters.min_arms',), 'value'),
+    'CIRCT_FLOW_SHIFT_SELECT_RADIX': (('syn.shifters.radix',), 'value'),
+    'CIRCT_FLOW_SHIFT_SELECT_RECIPES': (('syn.shifters.recipes',), 'value'),
+    'CIRCT_FLOW_SHIFT_SELECT_WIDE': (('syn.shifters.wide',), 'value'),
+    'CIRCT_FLOW_SLOW_CELL_RATIO': (('syn.library.slow_cell_ratio',), 'value'),
+    'CIRCT_FLOW_SPECIALIZE_INPUTS': (('syn.cleanup.specialize_inputs',), 'on1'),
+    'CIRCT_FLOW_SPECIALIZE_MUX_ARMS': (('syn.cleanup.specialize_mux_arms',), 'on1'),
+    'CIRCT_FLOW_SWEEP_STUBS': (('syn.post_map_sweep.stubs',), 'value'),
+    'CIRCT_VT_FLOP_CAP': (('syn.vt_swap.flop_cap', 'post.flop_cap'), 'value'),
+}
 
 
 class OptionError(ValueError):
@@ -136,12 +222,10 @@ class Option:
     range: Optional[Tuple[Optional[float], Optional[float]]] = None
     choices: Tuple[str, ...] = ()
     binds: Tuple[Any, ...] = ()
+    # a pack option's own legacy variables (pack_options.py; the pack's
+    # command reads them). circt-abc's own were removed in release 14:
+    # REMOVED_ENV.
     legacy_env: Tuple[str, ...] = ()
-    # how a legacy value maps: "value" (parsed by type), "on1" (bool: "1"
-    # on, "0" off), "invert" (bool: "1" means False), "on1_or" (bool: "1"
-    # on, "0" leaves the lower sources alone, as the shift_select variables
-    # did against the flow.yaml keys)
-    legacy_mode: str = "value"
     experimental: bool = False
     note: str = ""
     # False: recorded from the tech pack only (pack provenance); --set and a
@@ -238,43 +322,32 @@ class Option:
             return v
         raise AssertionError(t)
 
-    def legacy(self, text: str, var: str):
-        """The value a legacy variable's text stands for; None when it leaves
-        the lower sources alone (empty, or "0" of an on1_or flag)."""
-        where = f"legacy variable {var}"
-        if text == "":
-            return "" if self.empty_is_value else None
-        if self.type in ("int", "float", "bool", "choice") and text != text.strip():
-            # the old code passed such a value on verbatim (an error or a
-            # different meaning in the pass): refused rather than normalised
-            raise OptionError(f"{where}={text!r}: leading or trailing blank "
-                              f"(attribute {self.name})")
-        if self.type == "int" and re.match(r"^-?0\d", text):
-            raise OptionError(f"{where}={text!r}: leading zero (attribute "
-                              f"{self.name})")
-        if self.legacy_mode in ("on1", "invert", "on1_or"):
-            if text not in ("0", "1"):
-                raise OptionError(f"{where}={text!r}: must be 1 or 0 "
-                                  f"(attribute {self.name})")
-            on = text == "1"
-            if self.legacy_mode == "invert":
-                return not on
-            if self.legacy_mode == "on1_or" and not on:
-                return None
-            return on
-        return self.parse(text, where)
 
-    def to_legacy(self, value) -> Optional[str]:
-        """The legacy variable text for `value` (the inverse of legacy())."""
-        if value is None:
+def _legacy_value(o: "Option", mode: str, text: str, var: str):
+    """The value a removed variable's text stood for (legacy_to_settings);
+    None when it left the lower sources alone (empty, or "0" of an on1_or
+    flag). Modes: "value" (parsed by type), "on1" (bool: "1" on, "0" off),
+    "invert" (bool: "1" means False), "on1_or" (bool: "1" on, "0" unset)."""
+    where = f"legacy variable {var}"
+    if text == "":
+        return "" if o.empty_is_value else None
+    if o.type in ("int", "float", "bool", "choice") and text != text.strip():
+        raise OptionError(f"{where}={text!r}: leading or trailing blank "
+                          f"(attribute {o.name})")
+    if o.type == "int" and re.match(r"^-?0\d", text):
+        raise OptionError(f"{where}={text!r}: leading zero (attribute "
+                          f"{o.name})")
+    if mode in ("on1", "invert", "on1_or"):
+        if text not in ("0", "1"):
+            raise OptionError(f"{where}={text!r}: must be 1 or 0 "
+                              f"(attribute {o.name})")
+        on = text == "1"
+        if mode == "invert":
+            return not on
+        if mode == "on1_or" and not on:
             return None
-        if self.legacy_mode == "invert":
-            return "0" if value else "1"
-        if self.type == "bool":
-            return "1" if value else "0"
-        if self.type == "float":
-            return repr(float(value))
-        return str(value)
+        return on
+    return o.parse(text, where)
 
 
 _PATTERNS = {
@@ -334,9 +407,9 @@ def _o(name, type, default=None, help="", **kw) -> Option:
     return Option(name, type, default, help, **kw)
 
 
-def _flag(name, var, pass_name, option, help, default=False, **kw):
-    """A boolean pass option behind a legacy on/off variable."""
-    return _o(name, "bool", default, help, legacy_env=var, legacy_mode="on1",
+def _flag(name, pass_name, option, help, default=False, **kw):
+    """A boolean pass option."""
+    return _o(name, "bool", default, help,
               binds=PassOption(pass_name, option) if option else PassSwitch(pass_name),
               **kw)
 
@@ -345,37 +418,37 @@ _E = "CIRCT_FLOW_"
 
 OPTIONS: Tuple[Option, ...] = (
     # ---------------- syn.cleanup: design-level liveness and constants
-    _flag("syn.cleanup.prune_any_module", _E + "PRUNE_ANY_MODULE",
+    _flag("syn.cleanup.prune_any_module",
           "prune-unused-residual-outputs", "any-module",
           "erase output ports no instance reads, iterated 3x (stage 3)"),
-    _flag("syn.cleanup.prune_const_outputs", _E + "PRUNE_CONST_OUTPUTS",
+    _flag("syn.cleanup.prune_const_outputs",
           "prune-unused-residual-outputs", "propagate-constant-outputs",
           "also substitute instance results whose callee output is a literal (turns the prune loop on)"),
-    _flag("syn.cleanup.prune_output_fields", _E + "PRUNE_OUTPUT_FIELDS",
+    _flag("syn.cleanup.prune_output_fields",
           "prune-unused-residual-outputs", "prune-unused-output-fields",
           "split struct outputs into the fields some instance extracts (turns the prune loop on)"),
-    _flag("syn.cleanup.prune_residual_outputs", _E + "PRUNE_RESIDUAL_OUTPUTS",
+    _flag("syn.cleanup.prune_residual_outputs",
           "prune-unused-residual-outputs", None,
           "erase residual outputs the flattened design never reads (stage 4)", default=True),
-    _flag("syn.cleanup.specialize_inputs", _E + "SPECIALIZE_INPUTS",
+    _flag("syn.cleanup.specialize_inputs",
           "specialize-constant-module-inputs", "enable-specialize-constant-inputs",
           "module inputs every instance ties to the same literal become that literal (design-level)"),
-    _flag("syn.cleanup.rcp_sequential", _E + "RCP_SEQUENTIAL",
+    _flag("syn.cleanup.rcp_sequential",
           "propagate-register-constants", "mutual-fixpoint",
           "early propagate-register-constants plus fold-unknown-ops / mutual-fixpoint / absorbing-operands"),
-    _flag("syn.cleanup.ncrb_multi_instance", _E + "NCRB_MULTI_INSTANCE",
+    _flag("syn.cleanup.ncrb_multi_instance",
           "narrow-constant-register-bits", "cross-multi-instance",
           "narrow-constant-register-bits: module inputs resolve to the meet over all instances"),
-    _flag("syn.cleanup.ncrb_aggregates", _E + "NCRB_AGGREGATES",
+    _flag("syn.cleanup.ncrb_aggregates",
           "narrow-constant-register-bits", "cross-aggregates",
           "narrow-constant-register-bits: evaluate struct/array values as packed known bits"),
-    _flag("syn.cleanup.ncrb_unreset_holds", _E + "NCRB_UNRESET_HOLDS",
+    _flag("syn.cleanup.ncrb_unreset_holds",
           "narrow-constant-register-bits", "fold-unreset-holds",
           "X-OPTIMISTIC: hypothesise reset-less registers as zero"),
-    _flag("syn.cleanup.dead_output_bits", _E + "DEAD_OUTPUT_BITS",
+    _flag("syn.cleanup.dead_output_bits",
           "narrow-dead-output-bits", None,
           "zero output-port bits no instance reads (design-level); with it precise-bitcast", default=True),
-    _flag("syn.cleanup.dedup_registers", _E + "DEDUP_REGISTERS",
+    _flag("syn.cleanup.dedup_registers",
           "dedup-registers", "enable-register-dedup",
           "merge register replicas (costs timing)"),
     # ---------------- syn.retime: register retiming (retime.py)
@@ -434,192 +507,163 @@ OPTIONS: Tuple[Option, ...] = (
        "inlined, bit-blasted form (the lowering, not the moves; arithmetic makes "
        "this SAT-hard, e.g. multipliers against compressor trees)",
        binds=StageParam("structural_mapping", "retime.verify")),
-    _flag("syn.cleanup.narrow_ext_mul", _E + "NARROW_EXT_MUL",
+    _flag("syn.cleanup.narrow_ext_mul",
           "narrow-extended-multiplies", "enable-narrow-extended-multiplies",
           "sign-extended multiply -> zero-extended multiply plus correction"),
-    _flag("syn.cleanup.narrow_sparse_shift", _E + "NARROW_SPARSE_SHIFT",
+    _flag("syn.cleanup.narrow_sparse_shift",
           "narrow-sparse-shifts", "enable-narrow-sparse-shifts",
           "shifts whose amount has constant bits"),
-    _flag("syn.cleanup.narrow_whole_value_reads", _E + "NARROW_WHOLE_VALUE_READS",
+    _flag("syn.cleanup.narrow_whole_value_reads",
           "narrow-whole-value-reads", None,
           "break word-level false cycles before outlining", default=True),
-    _flag("syn.cleanup.localize_rmw", _E + "LOCALIZE_RMW",
+    _flag("syn.cleanup.localize_rmw",
           "localize-dynamic-rmw", None,
           "per-entry lowering of dynamic-index read-modify-writes (stage 1)", default=True),
-    _flag("syn.cleanup.specialize_mux_arms", _E + "SPECIALIZE_MUX_ARMS",
+    _flag("syn.cleanup.specialize_mux_arms",
           "specialize-mux-arms", "enable",
           "rewrite mux arms under the value their select must have (before merging)"),
-    _flag("syn.cleanup.narrow_mux", _E + "NARROW_MUX",
+    _flag("syn.cleanup.narrow_mux",
           "narrow-mux-to-differing-bits", "enable-narrow-mux",
           "cut a wide mux to the bits where its arms differ (before the bridge)"),
     # ---------------- syn.mux
-    _flag("syn.mux.priority_decode", _E + "PRIORITY_DECODE",
+    _flag("syn.mux.priority_decode",
           "decode-mux-chains", "priority-decode",
           "decode non-exclusive mux chains with priority-encoded selects"),
     _o("syn.mux.priority_min_width", "int", 2,
        "with priority_decode: only data chains at least this wide", unit="bits",
-       range=(1, None), legacy_env=_E + "PRIORITY_MIN_WIDTH",
-       binds=PassOption("decode-mux-chains", "priority-min-width")),
-    _flag("syn.mux.select_prefix_or", _E + "SELECT_PREFIX_OR",
+       range=(1, None), binds=PassOption("decode-mux-chains", "priority-min-width")),
+    _flag("syn.mux.select_prefix_or",
           "select-chain-prefix-or", "enable",
           "collapse pass-through select chains into prefix ORs (turns internalize-self-fed-ports on)"),
     # ---------------- syn.clock_gating
     _o("syn.clock_gating.enable", "bool", True,
        "clock-gate-inference gates registers (false: every register on the plain clock)",
-       legacy_env=_E + "NO_CLOCK_GATING", legacy_mode="invert",
        binds=PassOption("clock-gate-inference", "enable-clock-gating")),
-    _flag("syn.clock_gating.bit_level", _E + "CG_BITLEVEL",
+    _flag("syn.clock_gating.bit_level",
           "clock-gate-inference", "bit-level-enables",
           "resolve enables per bit and split registers into same-enable parts", default=True),
-    _flag("syn.clock_gating.select_dont_care", _E + "CG_SELECT_DC",
+    _flag("syn.clock_gating.select_dont_care",
           "clock-gate-inference", "select-dont-care",
           "rewrite each gated part's load-mux selects under its own enable"),
     _o("syn.clock_gating.data_gate", "str", None,
        "data-following clock gating of named register slices: [module/]reg@lo-hi[@zero|xor],...",
-       legacy_env=_E + "DATA_GATE", binds=PassOption("data-gate-enables", "slices"),
+       binds=PassOption("data-gate-enables", "slices"),
        experimental=True,
        note="no sequential equivalence proof (combinationally exact; the ICG makes it a clock-gating equivalence)"),
     # ---------------- syn.multipliers (map-compressor-cells)
-    _flag("syn.multipliers.cells", _E + "MUL_CELLS",
+    _flag("syn.multipliers.cells",
           "map-compressor-cells", "enable-compressor-cells",
           "lower multiply compressor trees to two-output adder cells"),
     _o("syn.multipliers.min_width", "int", None, "multiplier width gate (pass default 16)",
-       unit="bits", range=(1, None), legacy_env=_E + "MUL_CELLS_MIN_WIDTH",
-       binds=PassOption("map-compressor-cells", "min-width")),
-    _flag("syn.multipliers.merge_adds", _E + "MUL_CELLS_MERGE",
+       unit="bits", range=(1, None), binds=PassOption("map-compressor-cells", "min-width")),
+    _flag("syn.multipliers.merge_adds",
           "map-compressor-cells", "merge-adds", "fold add(x, product) into one compress tree"),
-    _flag("syn.multipliers.flatten_adds", _E + "MUL_CELLS_FLATTEN",
+    _flag("syn.multipliers.flatten_adds",
           "map-compressor-cells", "flatten-adds", "flatten nested adds into one compress plus one add"),
-    _flag("syn.multipliers.flatten_gated", _E + "MUL_CELLS_FLATTEN_GATED",
+    _flag("syn.multipliers.flatten_gated",
           "map-compressor-cells", "flatten-gated",
           "with flatten_adds: also flatten mux(c, sum, 0) gating", default=True),
-    _flag("syn.multipliers.prefix_final_adder", _E + "MUL_CELLS_PREFIX",
+    _flag("syn.multipliers.prefix_final_adder",
           "map-compressor-cells", "prefix-final-adder", "final two-row add as a Brent-Kung prefix network of cells"),
-    _flag("syn.multipliers.gate_compressors", _E + "MUL_CELLS_GATES",
+    _flag("syn.multipliers.gate_compressors",
           "map-compressor-cells", "gate-compressors", "every full/half adder as plain logic for ABC"),
     _o("syn.multipliers.cell_stages", "int", None, "hard adder cells only in the first N reduction stages",
-       range=(0, None), legacy_env=_E + "MUL_CELLS_CELL_STAGES",
-       binds=PassOption("map-compressor-cells", "cell-stages")),
+       range=(0, None), binds=PassOption("map-compressor-cells", "cell-stages")),
     _o("syn.multipliers.tree", "choice", None, "reduction tree shape (pass default dadda)",
-       choices=("dadda", "wallace", "array"), legacy_env=_E + "MUL_CELLS_TREE",
-       binds=PassOption("map-compressor-cells", "tree")),
-    _flag("syn.multipliers.nand_pp", _E + "MUL_CELLS_NANDPP",
+       choices=("dadda", "wallace", "array"), binds=PassOption("map-compressor-cells", "tree")),
+    _flag("syn.multipliers.nand_pp",
           "map-compressor-cells", "nand-pp",
           "NAND partial products, complement carried through the self-dual cells"),
-    _flag("syn.multipliers.map_final_adder", _E + "MUL_CELLS_MAPFINAL",
+    _flag("syn.multipliers.map_final_adder",
           "map-compressor-cells", "map-final-adder",
           "leave each tree's final add to ABC (map-adder-chains skips it)"),
     _o("syn.multipliers.map_final_min_width", "int", None,
        "with map_final_adder: final adds narrower than N stay adder-cell chains",
-       unit="bits", range=(0, None), legacy_env=_E + "MUL_CELLS_MAPFINAL_MINW",
-       binds=PassOption("map-compressor-cells", "map-final-min-width")),
+       unit="bits", range=(0, None), binds=PassOption("map-compressor-cells", "map-final-min-width")),
     # ---------------- syn.adders
     _o("syn.adders.arch", "choice", "BRENT-KUNG",
        "architecture CombToSynth uses for comb.add/icmp (none: its width heuristic)",
        choices=("RIPPLE-CARRY", "SKLANSKEY", "BRENT-KUNG", "KOGGE-STONE", "none", ""),
-       legacy_env=_E + "ADDER_ARCH", binds=PassOption("set-adder-arch", "arch"),
+       binds=PassOption("set-adder-arch", "arch"),
        empty_is_value=True,
        note='"" runs set-adder-arch with an empty arch (it stamps nothing), as a set but empty '
             'CIRCT_FLOW_ADDER_ARCH did'),
-    _flag("syn.adders.carry_in", _E + "ADD_CARRY_IN", "lower-carry-in-adds", "enable",
+    _flag("syn.adders.carry_in", "lower-carry-in-adds", "enable",
           "a + b + zext(c) as one {a,1} + {b,c} add"),
     _o("syn.adders.cells.min_width", "int", None,
        "map-adder-chains: adds at or above this width become a ripple of adder cells (unset: off)",
-       unit="bits", range=(1, None), legacy_env=_E + "ADDER_CELLS",
-       binds=PassOption("map-adder-chains", "min-width")),
+       unit="bits", range=(1, None), binds=PassOption("map-adder-chains", "min-width")),
     _o("syn.adders.cells.max_width", "int", None, "map-adder-chains: only adds at or below this width",
-       unit="bits", range=(0, None), legacy_env=_E + "ADDER_CELLS_MAX",
-       binds=PassOption("map-adder-chains", "max-width")),
-    _flag("syn.adders.cells.increments", _E + "ADDER_CELLS_INCREMENTS",
+       unit="bits", range=(0, None), binds=PassOption("map-adder-chains", "max-width")),
+    _flag("syn.adders.cells.increments",
           "map-adder-chains", "increments", "x + 1 as an inverter + half-adder ripple", default=True),
     _o("syn.adders.cells2.min_width", "int", None,
        "second map-adder-chains instance: minimum width (unset: off)", unit="bits",
-       range=(1, None), legacy_env=_E + "ADDCH2_MIN",
-       binds=PassOption("map-adder-chains", "min-width")),
+       range=(1, None), binds=PassOption("map-adder-chains", "min-width")),
     _o("syn.adders.cells2.max_width", "int", 0,
        "second map-adder-chains instance: maximum width (0: none)", unit="bits",
-       range=(0, None), legacy_env=_E + "ADDCH2_MAX",
-       binds=PassOption("map-adder-chains", "max-width")),
+       range=(0, None), binds=PassOption("map-adder-chains", "max-width")),
     _o("syn.adders.prefix.min_width", "int", None,
        "map-prefix-adders: adds at or above this width become a prefix network of cells (unset: off)",
-       unit="bits", range=(1, None), legacy_env=_E + "PREFIX_ADDERS",
-       binds=PassOption("map-prefix-adders", "min-width")),
+       unit="bits", range=(1, None), binds=PassOption("map-prefix-adders", "min-width")),
     _o("syn.adders.prefix.max_width", "int", 0, "map-prefix-adders: maximum width (0: none)",
-       unit="bits", range=(0, None), legacy_env=_E + "PREFIX_MAX_WIDTH",
-       binds=PassOption("map-prefix-adders", "max-width")),
+       unit="bits", range=(0, None), binds=PassOption("map-prefix-adders", "max-width")),
     _o("syn.adders.prefix.arch", "choice", "SKLANSKEY", "map-prefix-adders architecture",
-       choices=ARCHS, legacy_env=_E + "PREFIX_ARCH",
-       binds=PassOption("map-prefix-adders", "arch")),
+       choices=ARCHS, binds=PassOption("map-prefix-adders", "arch")),
     _o("syn.adders.prefix2.min_width", "int", None,
        "second map-prefix-adders instance: minimum width (unset: off)", unit="bits",
-       range=(1, None), legacy_env=_E + "PREFIX2_ADDERS",
-       binds=PassOption("map-prefix-adders", "min-width")),
+       range=(1, None), binds=PassOption("map-prefix-adders", "min-width")),
     _o("syn.adders.prefix2.max_width", "int", 0,
        "second map-prefix-adders instance: maximum width (0: none)", unit="bits",
-       range=(0, None), legacy_env=_E + "PREFIX2_MAX_WIDTH",
-       binds=PassOption("map-prefix-adders", "max-width")),
+       range=(0, None), binds=PassOption("map-prefix-adders", "max-width")),
     _o("syn.adders.prefix2.arch", "choice", "SKLANSKEY",
        "second map-prefix-adders instance: architecture", choices=ARCHS,
-       legacy_env=_E + "PREFIX2_ARCH", binds=PassOption("map-prefix-adders", "arch")),
-    _flag("syn.adders.prefix2.isolate_inputs", _E + "PREFIX2_ISOLATE",
+       binds=PassOption("map-prefix-adders", "arch")),
+    _flag("syn.adders.prefix2.isolate_inputs",
           "map-prefix-adders", "isolate-inputs",
           "second instance: first level one NAND2 + one NOR2 per operand bit"),
     _o("syn.adders.prefix2.boundary", "int", None,
        "second instance: 1 = NAND2/NOR2 g/t boundary on both operands, ABC maps the rest; 0 off",
-       range=(0, 1), legacy_env=_E + "PREFIX2_BOUNDARY",
-       binds=PassOption("map-prefix-adders", "boundary")),
+       range=(0, 1), binds=PassOption("map-prefix-adders", "boundary")),
     # ---------------- syn.shifters
-    _flag("syn.shifters.barrel", _E + "BARREL_SHIFT", "lower-barrel-shifts", "enable",
+    _flag("syn.shifters.barrel", "lower-barrel-shifts", "enable",
           "variable shifts as log2(width) stages of 2:1 muxes"),
     _o("syn.shifters.early", "bool", False,
        "map-shift-select in the early position (before clock gating); flow.yaml shift_select: (early: true)",
-       legacy_env=_E + "SHIFT_SELECT_EARLY", legacy_mode="on1_or",
        binds=(PassSwitch("map-shift-select"), YamlKey(("shift_select",), "early"))),
     _o("syn.shifters.late", "bool", False,
        "map-shift-select in the legacy position (after decode-mux-chains); flow.yaml shift_select: {early: false}",
-       legacy_env=_E + "SHIFT_SELECT", legacy_mode="on1_or",
        binds=(PassSwitch("map-shift-select"), YamlKey(("shift_select",), "early"))),
     _o("syn.shifters.min_arms", "int", 12, "fewest arms of a shifter the pass takes", range=(1, None),
-       legacy_env=_E + "SHIFT_SELECT_MIN_ARMS",
        binds=(PassOption("map-shift-select", "min-arms"), YamlKey(("shift_select",), "min_arms"))),
     _o("syn.shifters.radix", "int", 4, "select radix", range=(1, None),
-       legacy_env=_E + "SHIFT_SELECT_RADIX",
        binds=(PassOption("map-shift-select", "radix"), YamlKey(("shift_select",), "radix"))),
     _o("syn.shifters.wide", "choice", "0", "wide cells: 0 none, 1 wide-cells, 2 wide4-cells",
-       choices=("0", "1", "2"), legacy_env=_E + "SHIFT_SELECT_WIDE",
-       binds=(PassOption("map-shift-select", "wide4-cells"), YamlKey(("shift_select",), "wide"))),
+       choices=("0", "1", "2"), binds=(PassOption("map-shift-select", "wide4-cells"), YamlKey(("shift_select",), "wide"))),
     _o("syn.shifters.recipes", "str", "", "digit recipes (';'-separated list)",
-       legacy_env=_E + "SHIFT_SELECT_RECIPES",
        binds=(PassOption("map-shift-select", "recipes"), YamlKey(("shift_select",), "recipes"))),
     _o("syn.shifters.direct_decode", "bool", False, "digit selects from the raw amount bits",
-       legacy_env=_E + "SHIFT_SELECT_DIRECT", legacy_mode="on1_or",
        binds=(PassOption("map-shift-select", "direct-decode"),
               YamlKey(("shift_select",), "direct_decode"))),
     _o("syn.shifters.default_dont_care", "bool", False,
        "NOT EXACT, per-design assumption: unmatched amounts are don't cares",
-       legacy_env=_E + "SHIFT_SELECT_DONTCARE", legacy_mode="on1_or",
        binds=(PassOption("map-shift-select", "default-dont-care"),
               YamlKey(("shift_select",), "default_dont_care"))),
     _o("syn.shifters.select_max_fanout", "int", None, "digit-select nets of up to N loads stay unbuffered",
-       range=(1, None), legacy_env=_E + "SHIFT_SELECT_MAXFO",
-       binds=(PassOption("map-shift-select", "select-max-fanout"),
+       range=(1, None), binds=(PassOption("map-shift-select", "select-max-fanout"),
               YamlKey(("shift_select",), "select_max_fanout"))),
     _o("syn.shifters.l2_range_gate", "int", None,
        "level-2 nodes selected by digit AND coarse range of the last digit (N values per range)",
-       range=(1, None), legacy_env=_E + "SHIFT_SELECT_L2GATE",
-       binds=(PassOption("map-shift-select", "l2-range-gate"),
+       range=(1, None), binds=(PassOption("map-shift-select", "l2-range-gate"),
               YamlKey(("shift_select",), "l2_range_gate"))),
     _o("syn.shifters.l2_range_aligned", "bool", False, "ranges are aligned blocks (shared range selects)",
-       legacy_env=_E + "SHIFT_SELECT_L2ALIGNED", legacy_mode="on1_or",
        binds=(PassOption("map-shift-select", "l2-range-aligned"),
               YamlKey(("shift_select",), "l2_range_aligned"))),
     _o("syn.shifters.l2_range_compose", "bool", False, "gated select = digit select AND range select, shared",
-       legacy_env=_E + "SHIFT_SELECT_L2COMPOSE", legacy_mode="on1_or",
        binds=(PassOption("map-shift-select", "l2-range-compose"),
               YamlKey(("shift_select",), "l2_range_compose"))),
     _o("syn.shifters.select_dup_fanout", "int", None, "at most N loads per select gate; copies instead of buffers",
-       range=(1, None), legacy_env=_E + "SHIFT_SELECT_DUPFO",
-       binds=(PassOption("map-shift-select", "select-dup-fanout"),
+       range=(1, None), binds=(PassOption("map-shift-select", "select-dup-fanout"),
               YamlKey(("shift_select",), "select_dup_fanout"))),
     _o("syn.shifters.form", "choice", "recipe",
        "network form: recipe (the mixed-radix network) or window (level before the last copied "
@@ -664,41 +708,37 @@ OPTIONS: Tuple[Option, ...] = (
                                 YamlKey(("shift_select",), "window_direct"))),
     # ---------------- syn.datapath (PHYS-DP)
     _o("syn.datapath.overrides", "path", None, "per-op architecture overrides (dp-annotate ids)",
-       legacy_env=_E + "DP_OVERRIDES", binds=PassOption("dp-apply-arch", "json")),
+       binds=PassOption("dp-apply-arch", "json")),
     _o("syn.datapath.annotate_json", "path", None, "sidecar JSON of wide arithmetic ops and their anchors",
-       legacy_env=_E + "DP_JSON", binds=PassOption("dp-annotate", "json")),
-    _flag("syn.datapath.outline", _E + "OUTLINE_DATAPATH", "outline-datapath-ops", None,
+       binds=PassOption("dp-annotate", "json")),
+    _flag("syn.datapath.outline", "outline-datapath-ops", None,
           "every wide arithmetic op becomes its own residual"),
     _o("syn.datapath.outline_ids", "path", None, "with outline: only these dp-annotate ids",
-       legacy_env=_E + "DP_IDS", binds=PassOption("outline-datapath-ops", "ids")),
+       binds=PassOption("outline-datapath-ops", "ids")),
     # ---------------- syn.outline / abc / partition / fanout / sweep / library
     _o("syn.outline_after_flatten", "bool", False,
        "outline residual logic after flattening (one residual, ABC sees no module boundaries)",
-       legacy_env=_E + "OUTLINE_AFTER_FLATTEN", legacy_mode="on1",
        binds=StageParam("structural_mapping/flatten_shell/export_netlist", "outline-residual-logic position")),
     _o("syn.abc.nf_relax", "int", None, "&nf -t -R <n> per-output required time (+n%)",
-       unit="%", range=(-1, None), legacy_env=_E + "NF_RELAX",
-       binds=PassOption("abc-bridge", "nf-relax-per-output")),
+       unit="%", range=(-1, None), binds=PassOption("abc-bridge", "nf-relax-per-output")),
     _o("syn.abc.deepsyn_no_improve", "int", None, "&deepsyn -J (pass default 3)", range=(1, None),
-       legacy_env=_E + "DEEPSYN_J", binds=PassOption("abc-bridge", "deepsyn-no-improve")),
+       binds=PassOption("abc-bridge", "deepsyn-no-improve")),
     _o("syn.abc.deepsyn_time_sec", "int", None, "&deepsyn -T wall-clock limit per chain (machine-load dependent)",
-       unit="s", range=(0, None), legacy_env=_E + "DEEPSYN_SEC",
-       binds=PassOption("abc-bridge", "deepsyn-time-sec")),
-    _flag("syn.abc.internalize_self_fed", _E + "INTERNALIZE_SELF_FED", "merge-residual-modules",
+       unit="s", range=(0, None), binds=PassOption("abc-bridge", "deepsyn-time-sec")),
+    _flag("syn.abc.internalize_self_fed", "merge-residual-modules",
           "internalize-self-fed-ports", "internalise merged-instance inputs driven by the same instance"),
-    _flag("syn.abc.free_dead_outputs", _E + "FREE_DEAD_OUTPUTS", "merge-residual-modules",
+    _flag("syn.abc.free_dead_outputs", "merge-residual-modules",
           "free-dead-output-ports", "constant-drive merged-instance outputs with no consumer"),
     _o("syn.abc.partition.group_map", "path", None, "JSON {module: group}: pin the grouping",
-       legacy_env=_E + "GROUP_MAP", binds=PassOption("merge-residual-modules", "group-map")),
+       binds=PassOption("merge-residual-modules", "group-map")),
     _o("syn.abc.partition.group_by_depth", "bool", False, "group residual modules by AIG depth (depth_groups.py)",
-       legacy_env=_E + "GROUP_BY_DEPTH", legacy_mode="on1",
        binds=StageParam("merge_and_map (partitioned)", "depth_groups.py group map")),
     _o("syn.abc.partition.isolate_substr", "str", None, "modules containing this go to the last group alone",
-       legacy_env=_E + "ISOLATE_SUBSTR", binds=PassOption("merge-residual-modules", "isolate-substr")),
-    _flag("syn.abc.partition.isolate_each", _E + "ISOLATE_EACH", "merge-residual-modules", "isolate-each",
+       binds=PassOption("merge-residual-modules", "isolate-substr")),
+    _flag("syn.abc.partition.isolate_each", "merge-residual-modules", "isolate-each",
           "with isolate_substr: one group per isolated module"),
     _o("syn.abc.partition.group_scripts", "path", None, "JSON {group: abc script}: per-group ABC body",
-       legacy_env=_E + "GROUP_SCRIPTS", binds=PassOption("abc-bridge", "abc-script-file")),
+       binds=PassOption("abc-bridge", "abc-script-file")),
     _o("syn.abc.partition.map_once", "bool", False,
        "map every residual module instantiated more than once ONCE, by itself, instead of once per instance "
        "(map_once.py; changes the netlist: such a module is optimised alone)",
@@ -712,12 +752,11 @@ OPTIONS: Tuple[Option, ...] = (
     _o("syn.abc.partition.map_cache_verify", "bool", False, "with map_cache: map on every hit as well and stop if the bytes differ (refused without map_cache)",
        binds=StageParam("merge_and_map (partitioned)", "map_cache.py")),
     _o("syn.fanout.max", "int", None, "limit-fanout: balanced buffer trees above N loads (unset: off)",
-       range=(1, None), legacy_env=_E + "MAX_FANOUT", binds=PassOption("limit-fanout", "max-fanout")),
+       range=(1, None), binds=PassOption("limit-fanout", "max-fanout")),
     _o("syn.post_map_sweep.enable", "bool", False, "bit-level dead-logic sweep of the mapped netlist",
-       legacy_env=_E + "POST_MAP_SWEEP", legacy_mode="on1",
        binds=StageParam("export_netlist", "post_map_sweep.py")),
     _o("syn.post_map_sweep.stubs", "str", "", "comma list of blackbox stub files for the sweep's read",
-       legacy_env=_E + "SWEEP_STUBS", binds=StageParam("post_map_sweep", "--stubs")),
+       binds=StageParam("post_map_sweep", "--stubs")),
     _o("syn.library.dont_use_structural", "bool", False,
        "the profile's dont_use patterns also keep the structural mapping passes off those cells "
        "(circt-abc-opt --liberty-dont-use); without it only ABC's library leaves them out. A multibit "
@@ -726,14 +765,13 @@ OPTIONS: Tuple[Option, ...] = (
        binds=StageParam("the pass commands of the stages and of run_pass", "--liberty-dont-use")),
     _o("syn.library.slow_cell_ratio", "float", None,
        "slow-cell filter: cells slower than ratio x median leave ABC's library (overrides the pack's ratio)",
-       range=(0, None), legacy_env=_E + "SLOW_CELL_RATIO",
-       binds=(StageParam("config", "abc read_lib -X"), PackKey("slow_cell_filter"))),
+       range=(0, None), binds=(StageParam("config", "abc read_lib -X"), PackKey("slow_cell_filter"))),
     # ---------------- syn.vt_swap / post: flop cap (recipe key + legacy variable)
     _o("syn.vt_swap.flop_cap", "str", "", "ladder token above which the synthesis swap never moves a flop",
-       legacy_env="CIRCT_VT_FLOP_CAP", binds=YamlKey(("vt_swap",), "flop_cap"),
+       binds=YamlKey(("vt_swap",), "flop_cap"),
        note="a flop is a cell whose name contains DFF (doc/passes.md)"),
     _o("post.flop_cap", "str", "", "ladder token above which the post-layout swap never moves a flop",
-       legacy_env="CIRCT_VT_FLOP_CAP", binds=YamlKey(("pnr", "post_layout"), "flop_cap")),
+       binds=YamlKey(("pnr", "post_layout"), "flop_cap")),
     # ---------------- syn.scoped: commands on selected objects (scoping.py)
     _o("syn.scoped", "object", None,
        "scoped settings: a list of {command, targets, values} (gate_register on register bit ranges "
@@ -745,10 +783,10 @@ OPTIONS: Tuple[Option, ...] = (
        overlay=False),
     # ---------------- run.* (mechanics)
     _o("run.ladder.submit", "str", None, "closure ladder: job submit template ({cmd} or {cmdq})",
-       legacy_env=_E + "LADDER_SUBMIT", binds=YamlKey(("pnr", "ladder"), "submit"),
+       binds=YamlKey(("pnr", "ladder"), "submit"),
        overlay=True),
     _o("run.ladder.cancel", "str", None, "closure ladder: job cancel template ({name})",
-       legacy_env=_E + "LADDER_CANCEL", binds=YamlKey(("pnr", "ladder"), "cancel"),
+       binds=YamlKey(("pnr", "ladder"), "cancel"),
        overlay=True),
 )
 
@@ -946,12 +984,13 @@ def registry() -> Dict[str, Option]:
 
 
 def legacy_map() -> Dict[str, Tuple[str, ...]]:
-    """{legacy variable: (attribute, ...)}."""
-    m: Dict[str, Tuple[str, ...]] = {}
-    for o in registry().values():
-        for v in o.legacy_env:
-            m[v] = m.get(v, ()) + (o.name,)
-    return m
+    """{removed legacy variable: (attribute, ...)}."""
+    return {v: names for v, (names, _mode) in REMOVED_ENV.items()}
+
+
+def removed_vars(name: str) -> Tuple[str, ...]:
+    """The removed legacy variables option `name` replaced."""
+    return tuple(v for v, (names, _m) in sorted(REMOVED_ENV.items()) if name in names)
 
 
 def suggest(name: str, n: int = 3) -> str:
@@ -979,7 +1018,7 @@ def is_interface_var(var: str) -> bool:
 
 # ---------------------------------------------------------------- settings
 
-SOURCES = ("argument", "env", "recipe", "techpack", "default")
+SOURCES = ("argument", "recipe", "techpack", "default")
 
 
 @dataclass
@@ -987,7 +1026,6 @@ class Settings:
     """The resolved value and source of every option."""
     values: Dict[str, Any] = field(default_factory=dict)
     sources: Dict[str, str] = field(default_factory=dict)
-    legacy_used: Dict[str, str] = field(default_factory=dict)
     strict: bool = False
     # the names a flow.yaml `options:` mapping set ({name: value as given});
     # a power flow passes them on to its domain sub-runs
@@ -1043,31 +1081,19 @@ def _use_instead(names) -> str:
     return adv if adv else f"{' / '.join(names)} (--set NAME=VALUE)"
 
 
-def _warn_legacy(var: str, names: Tuple[str, ...], text: str,
-                 stream=None) -> None:
-    if var in _WARNED:
-        return
-    _WARNED.add(var)
-    print(f"[circt_flow] WARNING: legacy environment variable {var}={text!r} "
-          f"is deprecated: set {' / '.join(names)} instead (--set NAME=VALUE, "
-          f"flow.yaml options:); it is no longer accepted from release "
-          f"{LEGACY_ENV_REMOVED_IN} on", file=stream or sys.stderr)
-
-
 def check_environment(env: Mapping[str, str], strict: bool) -> None:
-    """Unknown CIRCT_FLOW_* / CIRCT_VT_* names are an error under --strict
-    (a warning otherwise); so is any legacy variable under --strict."""
+    """A removed legacy variable that is set is an error naming its option
+    (release 14 on). An unknown CIRCT_FLOW_* / CIRCT_VT_* name is an error
+    under --strict, a warning otherwise."""
     lm = legacy_map()
     for var in sorted(env):
         if not var.startswith(LEGACY_PREFIXES) or is_interface_var(var):
             continue
         if var in lm:
-            if strict:
-                raise OptionError(
-                    f"--strict: legacy environment variable {var} is set; use "
-                    f"{_use_instead(lm[var])}")
-            continue
-        near = difflib.get_close_matches(var, list(lm) + list(INTERFACE_VARS), 3, 0.7)
+            raise OptionError(
+                f"environment variable {var} was removed in release "
+                f"{LEGACY_ENV_REMOVED_IN}: use {_use_instead(lm[var])}")
+        near = difflib.get_close_matches(var, list(INTERFACE_VARS), 3, 0.7)
         msg = (f"unknown environment variable {var}: not an option of this flow"
                + (f" (did you mean {', '.join(near)}?)" if near else ""))
         if strict:
@@ -1085,8 +1111,9 @@ def resolve(argument: Optional[Mapping[str, Any]] = None,
             warn: bool = True, where: Optional[Mapping[str, str]] = None
             ) -> Settings:
     """Resolve every option (or only `names`). `argument`, `recipe`,
-    `techpack`: {dotted name: value}; `env`: the process environment (legacy
-    variables); `where`: {source: label} for messages (the recipe's file
+    `techpack`: {dotted name: value}; `env`: the process environment (a
+    removed legacy variable set in it is refused); `where`: {source: label}
+    for messages (the recipe's file
     name). Unknown names, bad values and a pack-only option set by an
     argument or a recipe raise OptionError."""
     reg = registry()
@@ -1113,22 +1140,6 @@ def resolve(argument: Optional[Mapping[str, Any]] = None,
         for lsrc, d in (("techpack", pack), ("recipe", rec)):
             if d.get(name) is not None:
                 val, src = d[name], lsrc
-        for var in o.legacy_env:
-            text = env.get(var)
-            if text is None:
-                continue
-            v = o.legacy(text, var)
-            if v is None:
-                continue
-            if strict:
-                raise OptionError(f"--strict: legacy environment variable "
-                                  f"{var} is set; use {_use_instead((name,))}")
-            if warn and _scoped_advice(legacy_map()[var]) is None:
-                # a legacy form of a scoped command: scoping.check warns once
-                # for the whole form, naming this variable and the scoped form
-                _warn_legacy(var, legacy_map()[var], text)
-            s.legacy_used[var] = text
-            val, src = v, "env"
         if arg.get(name) is not None:
             val, src = arg[name], "argument"
         s.values[name] = val
@@ -1233,13 +1244,13 @@ def not_settable(o: Option, label: str) -> OptionError:
 
 
 def legacy_to_settings(env: Mapping[str, str]) -> Dict[str, Any]:
-    """{dotted name: value} for the legacy variables in `env` (the attribute
-    form of an environment; tests and migration)."""
+    """{dotted name: value} for the removed legacy variables in `env` (the
+    attribute form of an old environment; migration and tests)."""
     out = {}
-    lm = legacy_map()
     for var, text in env.items():
-        for name in lm.get(var, ()):
-            v = registry()[name].legacy(text, var)
+        names, mode = REMOVED_ENV.get(var, ((), "value"))
+        for name in names:
+            v = _legacy_value(registry()[name], mode, text, var)
             if v is not None:
                 out[name] = v
     return out
@@ -1411,33 +1422,22 @@ def render_markdown() -> str:
              "GENERATED by `python3 -m circt_flow options --markdown > doc/options.md` from "
              "`scripts/circt_flow/options.py`; do not edit by hand (a test fails when it is stale).",
              "",
-             "Precedence, highest first: argument (`--set NAME=VALUE`), legacy environment variable "
-             "(transition only), recipe (the flow.yaml: `options:` and its sections), tech-pack `flow:` "
-             "default, built-in default. Every run writes `settings.json` (value and source of every "
-             "option, the tool commit, the pass pipeline as executed).",
+             "Precedence, highest first: argument (`--set NAME=VALUE`), recipe (the flow.yaml: "
+             "`options:` and its sections), tech-pack `flow:` default, built-in default. Every run "
+             "writes `settings.json` (value and source of every option, the tool commit, the pass "
+             "pipeline as executed).",
              "",
-             "## Deprecation", "",
-             f"The legacy `CIRCT_FLOW_*` / `CIRCT_VT_*` variables are accepted, with one warning each "
-             f"naming the replacing attribute, in release {FIRST_RELEASE_WITH_REGISTRY} (the release "
-             f"that ships this registry) through release {LEGACY_ENV_REMOVED_IN - 1}; from release "
-             f"{LEGACY_ENV_REMOVED_IN} on they are refused (`options.LEGACY_ENV_REMOVED_IN`). "
-             "`--strict` refuses them now, and refuses any unknown `CIRCT_FLOW_*` / `CIRCT_VT_*` name "
-             "in the environment.", "",
-             "Legacy values are read exactly as the old code read them: a flag is `1` or `0` "
-             "(anything else is an error; earlier releases read it as off, or as on for a default-on flag); "
-             "a number has no blank and no leading zero; an empty value is unset, except "
-             "`CIRCT_FLOW_ADDER_ARCH=` (empty), which keeps its old meaning (set-adder-arch runs "
-             "with an empty arch). A pack's `flow.env` (legacy names) is a tech-pack default: it "
-             "ranks below the flow.yaml and the environment (before the registry it was copied "
-             "into the process environment, above the flow.yaml's shift_select keys, and was "
-             "inherited by child processes); `--strict` refuses it.", "",
+             "## Removed: legacy environment variables", "",
+             f"The legacy `CIRCT_FLOW_*` / `CIRCT_VT_*` option variables were accepted, with a warning, "
+             f"in release {FIRST_RELEASE_WITH_REGISTRY} through release {LEGACY_ENV_REMOVED_IN - 1}. "
+             f"From release {LEGACY_ENV_REMOVED_IN} on, one that is set is an error naming the option "
+             "that replaces it, and so is a tech pack's `flow.env:` section. `python3 -m circt_flow "
+             "options --legacy` prints the variable -> option table; the \"replaces\" column below "
+             "has it per option. `--strict` also refuses any unknown `CIRCT_FLOW_*` / `CIRCT_VT_*` "
+             "name in the environment.", "",
              "## Release procedure", "",
              "Every public release bumps `CURRENT_RELEASE` in `scripts/circt_flow/options.py` "
-             f"(now {CURRENT_RELEASE}) in the same commit as the release. "
-             "`tests/test_options.py::test_legacy_shim_removed_by_its_release` fails while "
-             "`CURRENT_RELEASE >= LEGACY_ENV_REMOVED_IN` and any option still has a legacy "
-             "variable: the release that reaches it must first remove the shim (`legacy_env`, "
-             "`legacy_mode`, `INTERFACE_VARS` stay).", "",
+             f"(now {CURRENT_RELEASE}) in the same commit as the release.", "",
              "Options marked pack-only are recorded from the tech pack's `flow:` section for the "
              "record; `--set` and `options:` refuse them.", "",
              "An option value that contains commas (a list) must not travel through "
@@ -1446,7 +1446,7 @@ def render_markdown() -> str:
              "Pass them with `--set` or in the settings file; the flow's own submit and container paths "
              "(closure ladder, ORFS P&R, OpenSTA) carry no option that way.", "",
              "## Options", "",
-             "| option | type | default | binds | legacy variable | help |",
+             "| option | type | default | binds | replaces | help |",
              "|---|---|---|---|---|---|"]
     for name in sorted(reg):
         o = reg[name]
@@ -1460,8 +1460,7 @@ def render_markdown() -> str:
             (f" Needs: {', '.join(_need_text(k, v) for k, v in o.requires)}." if o.requires else "") + \
             (f" Note: {o.note}." if o.note else "")
         lines.append(f"| `{name}` | {t} | {d} | {'; '.join(map(str, o.binds))} | "
-                     f"{', '.join(f'`{v}`' for v in o.legacy_env)}"
-                     f"{' (' + o.legacy_mode + ')' if o.legacy_env and o.legacy_mode != 'value' else ''}"
+                     f"{', '.join(f'`{v}`' for v in removed_vars(name))}"
                      f" | {h.replace('|', '/')} |")
     lines += ["", "## Environment variables that are not options", "",
               "Exported by the flow to a pack's P&R command or a ladder rung (allowed under `--strict`):", ""]
@@ -1474,12 +1473,11 @@ def render_markdown() -> str:
 
 
 def mapping_table() -> str:
-    """legacy variable -> attribute (markdown)."""
-    lines = ["| legacy variable | attribute(s) | mode |", "|---|---|---|"]
-    for var, names in sorted(legacy_map().items()):
-        o = registry()[names[0]]
+    """removed legacy variable -> attribute (markdown)."""
+    lines = ["| removed variable | attribute(s) | mode |", "|---|---|---|"]
+    for var, (names, mode) in sorted(REMOVED_ENV.items()):
         lines.append(f"| `{var}` | {', '.join(f'`{n}`' for n in names)} | "
-                     f"{o.legacy_mode} |")
+                     f"{mode} |")
     return "\n".join(lines) + "\n"
 
 
@@ -1492,7 +1490,7 @@ def main(argv=None) -> int:
     ap.add_argument("--markdown", action="store_true",
                     help="print doc/options.md")
     ap.add_argument("--legacy", action="store_true",
-                    help="print the legacy variable -> attribute table")
+                    help="print the removed legacy variable -> attribute table")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--pack", metavar="PACK",
                     help="also list the P&R options of this tech pack (its directory or "
@@ -1532,19 +1530,20 @@ def main(argv=None) -> int:
         print(json.dumps([{"name": o.name, "type": o.type, "default": _jsonable(o.default),
                            "unit": o.unit, "range": o.range, "choices": list(o.choices),
                            "binds": [str(b) for b in o.binds],
-                           "legacy_env": list(o.legacy_env), "help": o.help,
+                           "replaces": list(removed_vars(o.name)), "help": o.help,
                            "experimental": o.experimental} for o in rows], indent=1))
         return 0
     for o in rows:
         print(f"{o.name:45s} {o.type:7s} {('unset' if o.default is None else repr(o.default)):14s} "
               f"{o.help}"
-              + (f"  [legacy {', '.join(o.legacy_env)}]" if o.legacy_env else ""))
+              + (f"  [replaces {', '.join(removed_vars(o.name))}]" if removed_vars(o.name) else ""))
     return 0
 
 
 def of(cfg) -> Settings:
     """The resolved settings of a FlowConfig; for an object without them (a
-    test's stand-in), the built-in defaults under the legacy environment."""
+    test's stand-in), the built-in defaults (a removed legacy variable in the
+    environment is refused)."""
     s = getattr(cfg, "settings", None)
     if isinstance(s, Settings):
         return s
@@ -1554,6 +1553,6 @@ def of(cfg) -> Settings:
 def cli_default(name: str, env: Optional[Mapping[str, str]] = None):
     """The value of one option for a stand-alone command line tool
     (postlayout, depth_groups) when its own argument is not given: the
-    legacy variable (warned, transition only), else the built-in default."""
+    built-in default (a removed legacy variable in `env` is refused)."""
     s = resolve(env=os.environ if env is None else env, names=[name])
     return s.get(name)

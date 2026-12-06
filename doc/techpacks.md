@@ -800,7 +800,7 @@ ABC's load-aware delay model is optimistic for cells whose delay is dominated
 by a tall transistor stack (4-input NAND/NOR, wide AOI, and so on), so area
 recovery can pick them although a netlist with more levels of 2-input cells is
 faster after placement. `flow.slow_cell_filter: {ratio: 1.3, slew_ps: 30,
-load_ff: 2.5}` (example values; opt-in; absent means off, or `CIRCT_FLOW_SLOW_CELL_RATIO=<ratio>`)
+load_ff: 2.5}` (example values; opt-in; absent means off, or the option `syn.library.slow_cell_ratio`)
 lists the combinational single-output cells whose delay at one reference slew
 and load exceeds `ratio` times the median of all of them and hands them to
 ABC's `read_lib` as `-X <cell>`. Nothing in it knows a cell name: delays come
@@ -1046,7 +1046,7 @@ Each setting a pack can default resolves, highest first:
 
 1. the command line (`python3 -m circt_flow ... --sv2v-docker-image ...`);
 2. the environment (`SV2V_DOCKER_IMAGE`, `ENABLE_CLASSICAL_RESUB`,
-   `ABC_PARTITIONS`, or the `CIRCT_FLOW_*` knob itself);
+   `ABC_PARTITIONS`), or the option (`--set`, the flow config's `options:`);
 3. the pack's `flow:` default;
 4. the flow's built-in default.
 
@@ -1054,16 +1054,14 @@ The keys a `flow:` section may set are `profile.FLOW_DEFAULTS`:
 `sv2v_docker_image`, `abc_script_file` (a path in the pack),
 `abc_read_lib_args`, `enable_classical_resub`, `partitions`,
 `mapping_target` (see "Modes and the mapping target"), `fanout_buffer`
-(see "Fanout buffering"; a rail's own overrides it key by key), `options`
-and `env`. `options` sets defaults for the flow's options by their dotted
+(see "Fanout buffering"; a rail's own overrides it key by key) and
+`options`. `options` sets defaults for the flow's options by their dotted
 names (`doc/options.md`); they rank below the flow config (its `options:`
-mapping and its sections), an argument (`--set`) and, during the
-transition, a legacy environment variable. `env` is the legacy form: the
-`CIRCT_FLOW_*` names of those options, accepted with a deprecation warning
-at the same rank (refused under `--strict` and from release 13 on); a YAML
-boolean means `1`/`0`.
+mapping and its sections) and an argument (`--set`). `env`, the legacy
+form (the `CIRCT_FLOW_*` names of those options), was removed in release
+14: a pack that still has it is refused, naming the options to set.
 
-`CIRCT_FLOW_OUTLINE_AFTER_FLATTEN=1` moves the outlining of unmapped logic
+The option `syn.outline_after_flatten` moves the outlining of unmapped logic
 after the hierarchy is flattened, so ABC receives one residual module
 spanning the design instead of one per module. The exported netlist is
 still flat: the single `<top>_residual` module is made private before the

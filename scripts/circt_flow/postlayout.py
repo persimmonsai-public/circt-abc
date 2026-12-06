@@ -741,8 +741,7 @@ def run_flow(cfg, spec: PostLayoutSpec, pnr_dir: Path) -> Optional[dict]:
     if not fl:
         raise vtswap.VtSwapError(f"post_layout: {prof.name} has no "
                                  "vt_flavours:")
-    # the option post.flop_cap: the key, or an argument / the legacy
-    # variable over it (options.py)
+    # the option post.flop_cap: the key, or an argument over it (options.py)
     from . import options
     import dataclasses as _dc
     spec = _dc.replace(spec, flop_cap=options.of(cfg)["post.flop_cap"])
@@ -820,9 +819,7 @@ def main(argv=None) -> int:
                     "slack floor of PS picoseconds (other cells untouched)")
     ap.add_argument("--flop-cap", default=None,
                     help="ladder token above which no flop is moved (option "
-                    "post.flop_cap; default none; the legacy variable "
-                    "CIRCT_VT_FLOP_CAP applies, with a warning, when this is "
-                    "not given)")
+                    "post.flop_cap; default none)")
     ap.add_argument("--also-spef", default="",
                     help="second parasitic view (SPEF) timed together with "
                     "--spef: worst slack over both (needs a hold corner)")

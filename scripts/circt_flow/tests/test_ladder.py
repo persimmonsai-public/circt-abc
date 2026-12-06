@@ -648,11 +648,12 @@ def test_handle_returns_the_jobs_own_status_behind_a_submit_command(tmp_path):
 
 
 def test_the_submit_override_is_validated_like_the_config_key(tmp_path, monkeypatch):
+    from circt_flow import options
     w = World(tmp_path, {"0": GOOD})
-    monkeypatch.setenv("CIRCT_FLOW_LADDER_SUBMIT", "sbatch --wait --wrap x")
+    w.cfg.settings = options.resolve(argument={"run.ladder.submit": "sbatch --wait --wrap x"})
     with pytest.raises(L.LadderError, match=r"must contain \{cmd\}"):
         L.run_flow(w.cfg, log=lambda m: None)
-    monkeypatch.setenv("CIRCT_FLOW_LADDER_SUBMIT", "srun ${J} {cmd}")
+    w.cfg.settings = options.resolve(argument={"run.ladder.submit": "srun ${J} {cmd}"})
     with pytest.raises(L.LadderError, match="not a placeholder"):
         L.run_flow(w.cfg, log=lambda m: None)
 
@@ -1205,13 +1206,15 @@ def test_cancel_without_submit_is_refused_at_run_time(tmp_path):
         L.run_flow(w.cfg, log=lambda m: None)
 
 
-def test_cancel_and_submit_can_both_come_from_the_environment(tmp_path, monkeypatch):
+def test_cancel_and_submit_can_both_come_from_arguments(tmp_path, monkeypatch):
+    from circt_flow import options
     wrapper = _wrapper(tmp_path)
     marker = tmp_path / "cancelled.txt"
     w = World(tmp_path, {"0": GOOD, "1": {**GOOD, "wait_for": "never"}},
               ladder={"param": "knob", "values": [0, 1], "from_stage": "cts"})
-    monkeypatch.setenv("CIRCT_FLOW_LADDER_SUBMIT", f"{wrapper} --job {{name}} {{cmd}}")
-    monkeypatch.setenv("CIRCT_FLOW_LADDER_CANCEL", f"echo {{name}} >> {marker}")
+    w.cfg.settings = options.resolve(argument={
+        "run.ladder.submit": f"{wrapper} --job {{name}} {{cmd}}",
+        "run.ladder.cancel": f"echo {{name}} >> {marker}"})
     assert w.run()[0] == 0
     assert marker.read_text().split()
 
