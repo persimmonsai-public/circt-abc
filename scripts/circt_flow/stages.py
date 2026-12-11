@@ -521,7 +521,7 @@ def structural_mapping(cfg: FlowConfig) -> Path:
             # fed them. CVA6's MMU reads 47 of the TLB's 64 PTE bits, so 17
             # per entry are dead. Sound at the design level only (gated by
             # top-level miters). OFF by default.
-            # ON by default since 2026-09-15: an area win and -536 flops on
+            # ON by default since 2026-09-15: an area win (fewer flops) on
             # cv64a6, part of the cv32a60x win above; cv32a60x top-level
             # bounded miter SUCCESS (14.9 M vars, seq 4 from reset).
             # CIRCT_FLOW_DEAD_OUTPUT_BITS=0 disables.
@@ -628,7 +628,7 @@ def structural_mapping(cfg: FlowConfig) -> Path:
             *(["--narrow-sparse-shifts=enable-narrow-sparse-shifts=true"]
               if S["syn.cleanup.narrow_sparse_shift"] else []),
             # Adder architecture CombToSynth will use for comb.add/icmp >= 8
-            # bits. Default BRENT-KUNG (2026-09-03: cv64a6 macro-flow P&R N=2
+            # bits. Default BRENT-KUNG (2026-09-03: P&R on a 64-bit core:
             # smaller std-cell area and power, timing met vs the width
             # heuristic's Sklansky/Kogge-Stone; ibex miter SUCCESS).
             # CIRCT_FLOW_ADDER_ARCH=<RIPPLE-CARRY|SKLANSKEY|BRENT-KUNG|
@@ -642,7 +642,7 @@ def structural_mapping(cfg: FlowConfig) -> Path:
             # tree's final two-row add as a Brent-Kung prefix network of cells.
             # Without it the final add is handed to ABC as an isolated cone,
             # and area-only `&deepsyn` collapses its prefix structure into a
-            # near-ripple -- measured on cv64a6, where it was the
+            # near-ripple, which made it the
             # compressor-cell arm's worst path. That, not the adder cells,
             # was the timing loss this lever was closed on.
             *([_compressor_cells_arg(cfg)] if S["syn.multipliers.cells"] else []),
@@ -697,7 +697,7 @@ def structural_mapping(cfg: FlowConfig) -> Path:
                   if not S["syn.adders.cells.increments"] else "")]
               if S["syn.adders.cells.min_width"] is not None else []),
             # CIRCT_FLOW_ADDCH2_MIN/_MAX (legacy) and the scoped form
-            # map_adders(form=cells): more map-adder-chains instances (ADDF/ADDH
+            # map_adders(form=cells): more map-adder-chains instances (full/half adder
             # ripple) for other width windows; scoping.py.
             *_sc.adder_args("cells"),
             # CIRCT_FLOW_PREFIX_ADDERS=<min-width>: every comb.add (a+b,

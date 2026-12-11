@@ -10,7 +10,7 @@ The legacy `CIRCT_FLOW_*` / `CIRCT_VT_*` option variables were accepted, with a 
 
 ## Release procedure
 
-Every public release bumps `CURRENT_RELEASE` in `scripts/circt_flow/options.py` (now 14) in the same commit as the release.
+Every public release bumps `CURRENT_RELEASE` in `scripts/circt_flow/options.py` (now 15) in the same commit as the release.
 
 Options marked pack-only are recorded from the tech pack's `flow:` section for the record; `--set` and `options:` refuse them.
 

@@ -224,7 +224,7 @@ period on the third run.
 way: retimed pipeline stages (min period, several rounds), the worst stage's
 OpenSTA data arrival after OpenROAD `repair_design` + `repair_timing` on the
 unplaced netlist (`syn.size.enable`), minus clock-to-Q, over the stage's
-model period. The default, 1.2, is a starting point. In such a calibration
+model period. The default, 1.0, is a starting point. In such a calibration
 the typed model tracks the sized stage more tightly than the level model,
 since it sees fanout and XOR/MUX cells. Unsized and unbuffered, both models
 under-predict by a wide margin (nets with a hundred or more loads dominate

@@ -42,7 +42,7 @@ LEVEL_FACTOR = 1.4
 # syn.retime.typed_factor (doc/retiming.md, "Delay calibration"). Only
 # mode=target and the input arrivals depend on it: min_period balances
 # relative delays.
-TYPED_FACTOR = 1.2
+TYPED_FACTOR = 1.0
 
 def _norm(fn: str) -> str:
     """A liberty function without blanks, redundant parentheses around a

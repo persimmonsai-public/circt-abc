@@ -106,6 +106,67 @@ against ORFS's own synthesis are next.
 
 ## Changes in this release
 
+Release 15: retiming, mapping and sizing options for retimed datapaths and
+control logic. Every new option is off by default: a design that mapped
+under release 14 with the same options gets the same stage commands. Three
+fixes change results where they apply (first three items).
+
+* Fix, retiming: a register class without a reset now also retimes
+  backward when its initial state cannot be justified. It has no initial
+  state to keep, and its new registers get no initial value. Before, such
+  a class was held to forward moves and often did not move at all: the
+  usual "logic, then N output registers" block whose pipeline registers
+  have no reset. A class with a reset is still held to forward moves when
+  unjustified. Only `syn.retime.enable` runs are affected.
+* Fix, fanout buffering (`fanout_buffer:`): loads that read a net through
+  an `assign` alias (a bus built by concatenation, as sv2v writes it)
+  count on the net they copy, so such a driver is buffered like any
+  other; before, it looked unloaded. A hierarchical netlist (a block's top
+  with its outlined residual module) is buffered module by module instead
+  of refused.
+* Fix, vt_swap: a module OpenSTA does not find whose name carries no VT
+  flavour is a hard macro and is timed as a black box; before, the swap
+  stopped with an error. A missing standard cell is still an error.
+* Retiming (`syn.retime.*`, see [doc/retiming.md](doc/retiming.md)):
+  * `input_arrival_ps` / `input_arrivals`: input ports arrive after the
+    clock edge (per port by regex), so the first registers sit nearer the
+    inputs.
+  * `delay_model: typed`: picoseconds per node type (AND, XOR, MUX, from
+    the library's fastest cells) plus a fanout term (`fanout_limit`
+    assumes a buffer tree), instead of unit and-inverter levels;
+    `typed_factor`, `level_factor` and the per-type delays override the
+    library figures.
+  * `rounds: N`: the register classes are retimed up to N times over,
+    each against where the others moved (a round that moves nothing ends
+    it).
+  * `merge_enables`: a clock's free-running class is retimed together with
+    its enabled and clock-gated classes without a reset; a moved register
+    takes the class of its position.
+  * `min_area`: minimum-area retiming (with fanout sharing, as a minimum
+    cut) at the reached period, so cuts land at narrow points of the logic.
+  * `compressor_cells`: `map-compressor-cells` runs before the retimer and
+    the retimer moves registers across each full/half adder cell as a
+    whole. `adder_cells` (`extract-adder-cells`, new pass): full (and with
+    `half_adder_cells`, half) adders found by function in the retimed
+    bit-level logic become the library's adder cells. `adder_arch`: the
+    prefix architecture of the adds the retimer's bit-blaster builds.
+* Mapping: `syn.multipliers.booth: radix4`, the compressor pass's own
+  radix-4 Booth partial products (fewer significant bits encoded,
+  sign-extension elimination, canonical signed digits for a constant).
+  Two opt-in ABC recipes: `recipes/control_sopb.abc` (single-cycle control
+  logic) and `recipes/retimed_dc2l.abc` (retimed datapath blocks).
+* Flow:
+  * `syn.size.*`: OpenROAD `repair_design` + `repair_timing` on the
+    unplaced mapped netlist in the fanout stage, with the netlist's
+    constants held by the pack's tie cells while it runs.
+  * `syn.cleanup.flatten_hierarchy`: private modules inlined before
+    stage 1, so constants and dead logic across module boundaries reach
+    the register passes.
+  * `syn.cleanup.sweep_dead_cells`: after mapping, library cells whose
+    outputs reach no live endpoint are removed.
+
+## Changes in release 14
+
 Release 14: register retiming, and the removal of the legacy environment
 variables announced in releases 11 to 13. A design that mapped under
 release 13 with its options set through `--set`, a flow config's
