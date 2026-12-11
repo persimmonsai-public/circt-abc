@@ -449,3 +449,19 @@ def test_default_swap_script_has_no_layout_machinery(tmp_path, monkeypatch):
     assert "proc sens_fix {max_iter paths margin} {}" in t
     assert "set hold_rounds 6" not in t and "set keep_clk 1" in t
 
+
+def test_sta_problems_macros_are_black_boxes_cells_are_errors():
+    fre = r"_(SL|R|L)_"
+    out = "\n".join([
+        "Warning 198: top.v line 12, module sram_macro_lvt not found. Creating black box for u_mem.",
+        "Warning 198: top.v line 40, module NAND2_X1_R_A not found. Creating black box for g1.",
+        "Warning 1241: x.lib line 3, max_transition is 0.0.",
+        "Error 2204: something else",
+    ])
+    bad, macros = vtswap.sta_problems(out, fre)
+    assert macros == {"sram_macro_lvt"}
+    assert len(bad) == 2 and "NAND2" in bad[0] and bad[1].startswith("Error")
+    assert vtswap.sta_problems("Warning 198: a, module sram_x not found. Creating black box for u.", fre) \
+        == ([], {"sram_x"})
+    # no flavour regex: every missing module stays an error
+    assert vtswap.sta_problems("module sram_x not found", "")[0] == ["module sram_x not found"]

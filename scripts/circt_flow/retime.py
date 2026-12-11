@@ -36,6 +36,14 @@ ROOT = Path(__file__).resolve().parents[2]
 # "Delay calibration".
 LEVEL_FACTOR = 1.4
 
+# delay_model typed: OpenSTA delay of the sized, mapped stage over the
+# model's ps (library cells at one load per AIG node, fanout term with
+# fanout_limit 8); a tech pack calibrates it for its library with
+# syn.retime.typed_factor (doc/retiming.md, "Delay calibration"). Only
+# mode=target and the input arrivals depend on it: min_period balances
+# relative delays.
+TYPED_FACTOR = 1.2
+
 def _norm(fn: str) -> str:
     """A liberty function without blanks, redundant parentheses around a
     literal and outer parentheses: "((!A)|(!B))" -> "!A|!B"."""
@@ -116,6 +124,122 @@ def gate_delay_ps(libs: Sequence[Path], exclude: Sequence[str] = ()) -> dict:
     return best
 
 
+def _truth(fn: str, pins: Sequence[str]) -> Optional[int]:
+    """The truth table of a liberty function over `pins` (bit i = the
+    output for input assignment i, pin k = bit k of i); None when the
+    function does not parse."""
+    expr = re.sub(r"\s+", " ", fn.strip())
+    expr = re.sub(r"(\w+)\s*'", r"!\1", expr)
+    expr = expr.replace("*", "&").replace("+", "|")
+    # Implicit AND between juxtaposed operands ("A B", ")(", ") A").
+    expr = re.sub(r"([\w)])\s+(?=[\w(!])", r"\1&", expr)
+    expr = re.sub(r"\)\s*\(", ")&(", expr)
+    py = expr.replace("!", "~")   # bitwise: only bit 0 is read
+    tt = 0
+    for i in range(1 << len(pins)):
+        env = {p: (i >> k) & 1 for k, p in enumerate(pins)}
+        try:
+            v = eval(py, {"__builtins__": {}}, env)  # liberty text, no names but pins
+        except Exception:
+            return None
+        tt |= (int(v) & 1) << i
+    return tt
+
+
+def _kind(tt: int, n: int) -> Optional[str]:
+    """and2 (AND/NAND/OR/NOR with any input inversions: one minterm or one
+    maxterm), xor2 (XOR/XNOR), mux2 (a 2:1 mux, any pin order / output
+    polarity) or None."""
+    full = (1 << (1 << n)) - 1
+    if n == 2:
+        if bin(tt).count("1") in (1, 3):
+            return "and2"
+        if tt in (0b0110, 0b1001):
+            return "xor2"
+        return None
+    if n == 3:
+        import itertools
+        for s, a, b in itertools.permutations(range(3)):
+            m = 0
+            for i in range(8):
+                bit = (i >> a) & 1 if (i >> s) & 1 else (i >> b) & 1
+                m |= bit << i
+            if tt in (m, full ^ m):
+                return "mux2"
+    return None
+
+
+def typed_delays(libs: Sequence[Path], exclude: Sequence[str] = ()) -> dict:
+    """The library figures behind delay-model=typed: the fastest two-input
+    AND-type (AND/NAND/OR/NOR), XOR/XNOR and 2:1 MUX cell at a load of one
+    of its own inputs (rise/fall averaged over its arcs, smallest input
+    transition), and ("fanout") the extra delay per further load of the
+    weakest AND-type cell (its slope from one to four loads)."""
+    import fnmatch
+    from .profile import _block_end
+    best: dict = {}
+    for lib in libs:
+        text = Path(lib).read_text(errors="ignore")
+        m = re.search(r'time_unit\s*:\s*"?([^";]+)"?\s*;', text)
+        unit = modes.unit_ps(m.group(1).strip() if m else "1ns")
+        templates = {}
+        for tm in re.finditer(r'^[ \t]*lu_table_template\s*\(', text, re.M):
+            g = modes.parse_group(text[tm.start():_block_end(
+                text, text.index("{", tm.start()))])
+            templates[g.args[0]] = g
+        for cm in _CELL.finditer(text):
+            name = cm.group(1)
+            if any(fnmatch.fnmatchcase(name, x) for x in exclude):
+                continue
+            body = text[cm.start():_block_end(text, cm.end() - 1)]
+            if not re.search(r'function\s*:', body):
+                continue
+            if re.search(r"^\s*(ff|latch|statetable)\s*\(", body, re.M):
+                continue
+            nin = len(re.findall(r'direction\s*:\s*"?input', body))
+            if nin not in (2, 3) or len(re.findall(r'direction\s*:\s*"?output', body)) != 1:
+                continue
+            g = modes.parse_group(body)
+            pins = [p for p in g.groups if p.kind == "pin"]
+            ins = [p for p in pins if p.attrs.get("direction") == "input"]
+            outs = [p for p in pins if p.attrs.get("direction") == "output"]
+            if len(ins) != nin or len(outs) != 1 or "function" not in outs[0].attrs:
+                continue
+            tt = _truth(outs[0].attrs["function"], [p.args[0] for p in ins])
+            kind = _kind(tt, nin) if tt is not None else None
+            if kind is None:
+                continue
+            try:
+                cap = max(float(p.attrs["capacitance"]) for p in ins)
+            except (KeyError, ValueError):
+                continue
+
+            def at(load):
+                d = [modes.eval_table(x, templates, load)
+                     for t in outs[0].sub("timing")
+                     for x in t.groups if x.kind in ("cell_rise", "cell_fall")]
+                return sum(d) / len(d) * unit if d else None
+            d1 = at(cap)
+            if d1 is None:
+                continue
+            if kind not in best or d1 < best[kind]["delay_ps"]:
+                best[kind] = {"cell": name, "library": Path(lib).name,
+                              "delay_ps": round(d1, 3)}
+            # The load slope of the weakest AND-type cell (the smallest
+            # input capacitance: a minimum-size drive, what an unsized
+            # netlist mostly has).
+            if kind == "and2" and ("_slope_cap" not in best or cap < best["_slope_cap"]):
+                best["_slope_cap"] = cap
+                best["_slope"] = {"cell": name, "library": Path(lib).name,
+                                  "per_load_ps": round(max(0.0, (at(4 * cap) - d1) / 3), 3)}
+    if "and2" not in best:
+        raise modes.ModeError("syn.retime: no two-input AND-type cell in "
+                              + ", ".join(Path(p).name for p in libs))
+    best.pop("_slope_cap")
+    best["fanout"] = best.pop("_slope")
+    return best
+
+
 def _libs(cfg) -> List[Path]:
     return [Path(p) for p in cfg.design.synth_lib_tt]
 
@@ -131,12 +255,15 @@ def model(cfg) -> dict:
     else:
         try:
             g = gate_delay_ps(_libs(cfg), exclude)
-            rec["node_delay_ps"] = round(g["delay_ps"] * LEVEL_FACTOR, 3)
+            lf = S["syn.retime.level_factor"] or LEVEL_FACTOR
+            rec["node_delay_ps"] = round(g["delay_ps"] * lf, 3)
             rec["node_delay_source"] = (f"{g['cell']} ({g['library']}) {g['delay_ps']} ps "
-                                        f"x LEVEL_FACTOR {LEVEL_FACTOR}")
+                                        f"x level factor {lf}")
         except (OSError, modes.ModeError) as e:
             print(f"[retime] no per-level delay from the library ({e}); "
                   "the pass's default is used", file=sys.stderr)
+    if S["syn.retime.delay_model"] == "typed":
+        rec.update(_typed(cfg, exclude))
     period = S["syn.retime.target_ps"]
     if period is None:
         period = getattr(cfg.design, "clock_period_ps", None)
@@ -150,8 +277,56 @@ def model(cfg) -> dict:
     return rec
 
 
+def _typed(cfg, exclude) -> dict:
+    """delay_model typed: per-type delays and the fanout slope (each from
+    its option, else the library's cell x TYPED_FACTOR)."""
+    S = cfg.settings
+    keys = (("and_delay_ps", "and2", "delay_ps"), ("xor_delay_ps", "xor2", "delay_ps"),
+            ("mux_delay_ps", "mux2", "delay_ps"), ("fanout_delay_ps", "fanout", "per_load_ps"))
+    rec, lib = {}, None
+    tf = S["syn.retime.typed_factor"] or TYPED_FACTOR
+    for opt, kind, field in keys:
+        if S[f"syn.retime.{opt}"] is not None:
+            rec[opt] = float(S[f"syn.retime.{opt}"])
+            continue
+        if lib is None:
+            try:
+                lib = typed_delays(_libs(cfg), exclude)
+            except (OSError, modes.ModeError) as e:
+                print(f"[retime] no typed delays from the library ({e}); "
+                      "the pass's defaults are used", file=sys.stderr)
+                lib = {}
+        if kind in lib and field in lib[kind]:
+            rec[opt] = round(lib[kind][field] * tf, 3)
+            rec[opt.replace("_ps", "_source")] = (f"{lib[kind]['cell']} ({lib[kind]['library']}) "
+                                                  f"{lib[kind][field]} ps x typed factor {tf}")
+    rec["fanout_limit"] = int(S["syn.retime.fanout_limit"] or 0)
+    return rec
+
+
 def report_path(cfg) -> Path:
     return Path(cfg.out_dir) / "retime_report.json"
+
+
+def input_arrivals(spec) -> List[str]:
+    """syn.retime.input_arrivals as the pass's list: `regex=ps` entries,
+    comma separated. The regex goes into a pass-option string, so it cannot
+    hold a comma, white space or braces."""
+    out = []
+    for item in str(spec).split(","):
+        item = item.strip()
+        if not item:
+            continue
+        rx, eq, ps = item.rpartition("=")
+        try:
+            ok = bool(eq and rx) and float(ps) >= 0
+        except ValueError:
+            ok = False
+        if not ok or any(c.isspace() or c in "{}" for c in rx):
+            raise ValueError(f"syn.retime.input_arrivals: {item!r} is not regex=ps "
+                             "(a regex without spaces, commas or braces, ps >= 0)")
+        out.append(f"{rx}={float(ps):g}")
+    return out
 
 
 def pass_args(cfg, *, emit_init: bool = False, witness: bool = False,
@@ -171,11 +346,36 @@ def pass_args(cfg, *, emit_init: bool = False, witness: bool = False,
             f"report={report or report_path(cfg)}"]
     if "node_delay_ps" in m:
         opts.append(f"node-delay-ps={m['node_delay_ps']}")
+    if (S["syn.retime.delay_model"] or "levels") != "levels":
+        opts.append(f"delay-model={S['syn.retime.delay_model']}")
+        for k in ("and_delay_ps", "xor_delay_ps", "mux_delay_ps", "fanout_delay_ps"):
+            if k in m:
+                opts.append(f"{k.replace('_', '-')}={m[k]}")
+        if m.get("fanout_limit"):
+            opts.append(f"fanout-limit={m['fanout_limit']}")
+    if int(S["syn.retime.rounds"] or 1) > 1:
+        opts.append(f"rounds={int(S['syn.retime.rounds'])}")
     if S["syn.retime.modules"]:
         opts.append("modules=" + ",".join(
             x.strip() for x in str(S["syn.retime.modules"]).split(",") if x.strip()))
+    if S["syn.retime.min_area"]:
+        opts.append("min-area=true")
+        if S["syn.retime.min_area_window"]:
+            opts.append(f"min-area-window={int(S['syn.retime.min_area_window'])}")
+        if S["syn.retime.min_area_rounds"] and int(S["syn.retime.min_area_rounds"]) != 100:
+            opts.append(f"min-area-rounds={int(S['syn.retime.min_area_rounds'])}")
+    if S["syn.retime.compressor_cells"]:
+        opts.append(f"adder-cells=true liberty={cfg.design.lib}")
+    if S["syn.retime.adder_arch"]:
+        opts.append(f"adder-arch={S['syn.retime.adder_arch']}")
     if S["syn.retime.dont_touch"]:
         opts.append(f"dont-touch={S['syn.retime.dont_touch']}")
+    if S["syn.retime.input_arrival_ps"]:
+        opts.append(f"input-arrival-ps={S['syn.retime.input_arrival_ps']}")
+    if S["syn.retime.input_arrivals"]:
+        opts.append("input-arrivals=" + ",".join(input_arrivals(S["syn.retime.input_arrivals"])))
+    if S["syn.retime.merge_enables"]:
+        opts.append("merge-enables=true")
     if emit_init:
         opts.append("emit-init=true")
     if witness:

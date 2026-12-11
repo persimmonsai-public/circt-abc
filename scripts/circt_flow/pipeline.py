@@ -159,14 +159,22 @@ def syn_map(cfg: FlowConfig, force: bool = False):
     stages.merge_and_map(cfg)
     stages.export_netlist(cfg)
     stages.opensta_compat_netlist(cfg)
+    from . import sweep
+    sweep.run(cfg)              # syn.cleanup.sweep_dead_cells
 
 
 def fanout_stage(cfg: FlowConfig, force: bool = False):
-    """Buffer high-fanout nets (the flow.yaml's fanout_buffer:)."""
-    if cfg.design.fanout is None:
-        return "skipped"
-    from . import fanout
-    fanout.run(cfg, cfg.design.fanout)
+    """Buffer high-fanout nets (the flow.yaml's fanout_buffer:), then size
+    the gates (syn.size.enable, size.py): sizing sees the buffer trees."""
+    from . import size
+    did = False
+    if cfg.design.fanout is not None:
+        from . import fanout
+        fanout.run(cfg, cfg.design.fanout)
+        did = True
+    if size.run(cfg) is not None:
+        did = True
+    return None if did else "skipped"
 
 
 def vt_swap_stage(cfg: FlowConfig, force: bool = False):

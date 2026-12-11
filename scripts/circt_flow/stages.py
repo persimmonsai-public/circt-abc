@@ -197,10 +197,16 @@ def hw_aggregate_to_comb(cfg: FlowConfig) -> Path:
             print(f"[circt_flow] WARNING: {cfg.circt_abc_opt} lacks "
                   "--localize-dynamic-rmw; skipping (rebuild the mapper, or "
                   "set syn.cleanup.localize_rmw=false to silence)")
-    print(f"[circt_flow] hw-aggregate-to-comb -> {cfg.core_mlir}")
+    # syn.cleanup.flatten_hierarchy: every private module inlined first, so
+    # a register whose input the parent ties off, or whose output the parent
+    # never reads, is visible as such to the register passes of stage 2
+    # (they work one module at a time).
+    flatten = ["--hw-flatten-modules"] if cfg.settings["syn.cleanup.flatten_hierarchy"] else []
+    print(f"[circt_flow] {'hw-flatten-modules + ' if flatten else ''}hw-aggregate-to-comb -> {cfg.core_mlir}")
     _run(
         [
             cfg.circt_opt,
+            *flatten,
             "--hw-aggregate-to-comb",
             "--canonicalize",
             "--cse",
@@ -238,6 +244,46 @@ def gen_stubs(cfg: FlowConfig) -> Path:
 # Stage 3: register-legalize + clock-gate-inference + narrow-dead-register-
 # bits + register-mapper + structural-mapper + cse + outline-residual-logic.
 # ---------------------------------------------------------------------------
+
+
+def _compressor_cells_arg(cfg) -> str:
+    """The --map-compressor-cells argument (syn.multipliers.*), also used
+    before retime-registers with syn.retime.compressor_cells."""
+    S = cfg.settings
+    return (f"--map-compressor-cells=enable-compressor-cells=true "
+            f"liberty={cfg.design.lib}"
+            + (f" min-width={S['syn.multipliers.min_width']}"
+               if S["syn.multipliers.min_width"] is not None else "")
+            + (f" booth={S['syn.multipliers.booth']}"
+               if S["syn.multipliers.booth"] else "")
+            + (f" booth-min-width={S['syn.multipliers.booth_min_width']}"
+               if S["syn.multipliers.booth_min_width"] is not None else "")
+            + (" merge-adds=true"
+               if S["syn.multipliers.merge_adds"] else "")
+            + (" flatten-adds=true"
+               + (" flatten-gated=false"
+                  if not S["syn.multipliers.flatten_gated"] else "")
+               if S["syn.multipliers.flatten_adds"] else "")
+            + (" prefix-final-adder=true"
+               if S["syn.multipliers.prefix_final_adder"] else "")
+            # gate_compressors (adders as plain logic for ABC), cell_stages
+            # (hard cells in the first N stages only), tree (dadda, wallace
+            # or array), nand_pp (NAND partial products, complement carried
+            # through the self-dual cells), map_final_adder (final add of
+            # each tree left to ABC).
+            + (" gate-compressors=true"
+               if S["syn.multipliers.gate_compressors"] else "")
+            + (f" cell-stages={S['syn.multipliers.cell_stages']}"
+               if S["syn.multipliers.cell_stages"] is not None else "")
+            + (f" tree={S['syn.multipliers.tree']}"
+               if S["syn.multipliers.tree"] else "")
+            + (" nand-pp=true"
+               if S["syn.multipliers.nand_pp"] else "")
+            + (" map-final-adder=true"
+               if S["syn.multipliers.map_final_adder"] else "")
+            # map_final_min_width: narrower final adds stay cells.
+            + (f" map-final-min-width={S['syn.multipliers.map_final_min_width']}"
+               if S["syn.multipliers.map_final_min_width"] is not None else ""))
 
 
 def _multibit_option(cfg: FlowConfig) -> str:
@@ -503,7 +549,22 @@ def structural_mapping(cfg: FlowConfig) -> Path:
             # (Leiserson-Saxe) on plain firregs, after clock gating and the
             # register clean-ups and before flops are chosen (retime.py,
             # RetimeRegistersPass.cpp). OFF by default.
+            # syn.retime.compressor_cells: multipliers become Booth partial
+            # products and a Dadda tree of the library's full/half adder cells
+            # here, before the retimer bit-blasts them; the retimer moves
+            # registers across each cell as a whole (retime-registers
+            # adder-cells), so the tree stays cells in a retimed module.
+            *([_compressor_cells_arg(cfg)]
+              if S["syn.retime.enable"] and S["syn.retime.compressor_cells"]
+              else []),
             *_retime.pass_args(cfg),
+            # syn.retime.adder_cells: the full adders the retimer's bit-level
+            # logic still holds (a multiplier's compressor trees, carry-save
+            # rows) become the library's full adder cells, as map-compressor-cells
+            # builds them for an unretimed multiplier (ExtractAdderCellsPass.cpp)
+            *([f"--extract-adder-cells=enable=true liberty={cfg.design.lib}"
+               + (" half-adders=true" if S["syn.retime.half_adder_cells"] else "")]
+              if S["syn.retime.enable"] and S["syn.retime.adder_cells"] else []),
             f"--register-mapper=liberty={cfg.design.lib}"
             + _multibit_option(cfg),
             # Must sit between register-mapper and outline-residual-logic.
@@ -584,38 +645,7 @@ def structural_mapping(cfg: FlowConfig) -> Path:
             # near-ripple -- measured on cv64a6, where it was the
             # compressor-cell arm's worst path. That, not the adder cells,
             # was the timing loss this lever was closed on.
-            *([f"--map-compressor-cells=enable-compressor-cells=true "
-               f"liberty={cfg.design.lib}"
-               + (f" min-width={S['syn.multipliers.min_width']}"
-                  if S["syn.multipliers.min_width"] is not None else "")
-               + (" merge-adds=true"
-                  if S["syn.multipliers.merge_adds"] else "")
-               + (" flatten-adds=true"
-                  + (" flatten-gated=false"
-                     if not S["syn.multipliers.flatten_gated"] else "")
-                  if S["syn.multipliers.flatten_adds"] else "")
-               + (" prefix-final-adder=true"
-                  if S["syn.multipliers.prefix_final_adder"] else "")
-               # CIRCT_FLOW_MUL_CELLS_GATES=1 (adders as plain
-               # logic for ABC), _CELL_STAGES=N (hard cells in the first N
-               # stages only), _TREE=dadda|wallace|array, _NANDPP=1 (NAND
-               # partial products, complement carried through the self-dual
-               # cells), _MAPFINAL=1 (final add of each tree left to ABC).
-               + (" gate-compressors=true"
-                  if S["syn.multipliers.gate_compressors"] else "")
-               + (f" cell-stages={S['syn.multipliers.cell_stages']}"
-                  if S["syn.multipliers.cell_stages"] is not None else "")
-               + (f" tree={S['syn.multipliers.tree']}"
-                  if S["syn.multipliers.tree"] else "")
-               + (" nand-pp=true"
-                  if S["syn.multipliers.nand_pp"] else "")
-               + (" map-final-adder=true"
-                  if S["syn.multipliers.map_final_adder"] else "")
-               # CIRCT_FLOW_MUL_CELLS_MAPFINAL_MINW=N, option
-               # syn.multipliers.map_final_min_width
-               + (f" map-final-min-width={S['syn.multipliers.map_final_min_width']}"
-                  if S["syn.multipliers.map_final_min_width"] is not None else "")]
-              if S["syn.multipliers.cells"] else []),
+            *([_compressor_cells_arg(cfg)] if S["syn.multipliers.cells"] else []),
             # comb.divu/modu/divs/mods (RTL `/` and `%` by a non-constant)
             # become a restoring divider of compares, subtracts and muxes:
             # CombToSynth cannot lower them, so without this the design does

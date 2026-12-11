@@ -428,19 +428,31 @@ _APPLIED_ELSEWHERE = {
     "syn.vt_swap.flop_cap": "test_flop_cap_key.py (vtswap.run reads the option)",
     "post.flop_cap": "test_flop_cap_key.py (postlayout.run_flow reads the option)",
     "syn.library.slow_cell_ratio": "test_slow_cell_ratio_reaches_the_filter",
+    # scale the library's cell delays: act only with a liberty file (this check's is absent)
+    "syn.retime.level_factor": "test_retime.py::test_delay_factors_scale_the_library_figures",
+    "syn.retime.typed_factor": "test_retime.py::test_delay_factors_scale_the_library_figures",
     # post.* section keys need a pack with vt_flavours: here they are only refused for the
     # lack of one; this one is shown to reach the swap script with such a pack
     "post.recover.block": "test_postlayout.py::test_new_post_layout_options_reach_the_swap_script",
     # acts only with a profile that has dont_use patterns (this check's flow.yaml has none)
     "syn.library.dont_use_structural": "test_dont_use_structural_reaches_every_mapper_command",
-    # read by the partitioned mapping stage in Python (the design decides which modules are shared; no tool command
-    # carries them): shown to act in test_map_once.py::test_the_stage_maps_shared_modules_once_and_groups_the_rest
     # run in Python after the structural command is built (retime.verify): shown to act in
     # test_retime.py::test_verify_options_reach_the_equivalence_check
     **{n: "test_retime.py::test_verify_options_reach_the_equivalence_check"
        for n in ("syn.retime.verify", "syn.retime.verify_clock", "syn.retime.verify_resets",
                  "syn.retime.verify_skip",
                  "syn.retime.verify_lowering")},
+    # read by sweep.run in Python at the end of syn_map (no stage command line carries it)
+    "syn.cleanup.sweep_dead_cells": "test_sweep.py::test_the_flow_step_sweeps_on_request",
+    # read by size.run / size.spec_from in Python at the end of syn_map (OpenROAD's script, not a stage
+    # command line): shown to act in test_size.py::test_size_options_reach_the_openroad_script
+    **{n: "test_size.py::test_size_options_reach_the_openroad_script"
+       for n in ("syn.size.enable", "syn.size.lef", "syn.size.dont_use", "syn.size.sdc",
+                 "syn.size.repair_design", "syn.size.max_fanout", "syn.size.repair_tns",
+                 "syn.size.max_passes", "syn.size.rounds", "syn.size.effort", "syn.size.image",
+                 "syn.size.openroad")},
+    # read by the partitioned mapping stage in Python (the design decides which modules are shared; no tool command
+    # carries them): shown to act in test_map_once.py::test_the_stage_maps_shared_modules_once_and_groups_the_rest
     **{n: "test_map_once.py::test_the_stage_maps_shared_modules_once_and_groups_the_rest"
        for n in ("syn.abc.partition.map_once", "syn.abc.partition.map_once_min_instances",
                  "syn.abc.partition.map_cache", "syn.abc.partition.map_cache_verify")},
@@ -791,3 +803,30 @@ def test_the_pipeline_editor_keeps_liberty_dont_use_with_the_tool(tmp_path):
     assert c.editable and [p.arg for p in c.passes] == ["--canonicalize", "--cse"]
     assert c.argv(c.passes[:1], dst="mid.mlir")[:3] == ["/BIN/opt", "--liberty-dont-use=TINV*", "--mlir-disable-threading"]
     assert c.argv(c.passes[1:], src="mid.mlir")[1] == "--liberty-dont-use=TINV*"
+
+
+def test_retime_compressor_cells_run_before_the_retimer(tmp_path):
+    """syn.retime.compressor_cells: map-compressor-cells (with the
+    syn.multipliers.* settings, here booth radix4) runs before
+    retime-registers, which gets adder-cells and the liberty; and
+    syn.retime.adder_arch reaches the retimer. Off: neither appears."""
+    def cmds(opts, d):
+        d.mkdir()
+        cfg = FlowConfig.load(_flow(d, {"options": opts}), d / "o")
+        with contextlib.redirect_stdout(io.StringIO()):
+            return [str(a) for c in golden_cmdlines.stage_commands(cfg) for a in c]
+    on = cmds({"syn.retime.enable": True, "syn.retime.compressor_cells": True,
+               "syn.multipliers.cells": True, "syn.multipliers.booth": "radix4",
+               "syn.multipliers.booth_min_width": 6,
+               "syn.retime.adder_arch": "BRENT-KUNG"}, tmp_path / "on")
+    rt = next(i for i, a in enumerate(on) if a.startswith("--retime-registers"))
+    mc = [i for i, a in enumerate(on) if a.startswith("--map-compressor-cells")]
+    assert mc and mc[0] < rt
+    assert "booth=radix4" in on[mc[0]] and "booth-min-width=6" in on[mc[0]]
+    words = on[rt].split("=", 1)[1].split(" ")
+    assert "adder-cells=true" in words and any(w.startswith("liberty=") for w in words)
+    assert "adder-arch=BRENT-KUNG" in words
+    off = cmds({"syn.retime.enable": True}, tmp_path / "off")
+    rt = next(i for i, a in enumerate(off) if a.startswith("--retime-registers"))
+    assert "adder-cells" not in off[rt] and "adder-arch" not in off[rt]
+    assert not any(a.startswith("--map-compressor-cells") for a in off)

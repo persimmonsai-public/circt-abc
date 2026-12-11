@@ -90,6 +90,31 @@ registers outside the class at their own initial values first, then at
 random values. A class that cannot be justified only moves forward, with
 or without a reset. The report says `initial values not justified` then.
 
+**Merged enable classes** (`merge-enables`, flow option
+`syn.retime.merge_enables`, off by default). One class at a time, an enabled
+(or clock-gated) input stage and the free-running pipeline behind it share
+the logic badly: the larger free-running class is balanced first with the
+input stage still at the ports, then the input stage only splits the front
+part. On a unit with one input and one output stage, the last segment keeps
+half of the logic instead of a third. With the option, a clock's
+free-running class (no enable, no reset) is retimed in one graph together
+with that clock's enabled and clock-gated classes without a reset (the
+clock of a gated class is traced through the `clock_gate_<n>` cell
+clock-gate-inference made). Each new register takes the class of its
+*position*: every edge says `phase(to) = phase(from) + w`, host signals and
+constants get a phase per use, and a register at depth k on a stem sits at
+phase(stem) + lag(stem) + k. Where every position of a connected component
+holds registers of one class, the solution is legal: all registers that
+cross one node sit at the same position, so they share their clock and
+enable, and holding (an enable or a gated clock) commutes with the logic it
+moves through. A class that shares a position with another class (the
+words of a FIFO, each on its own gate) or has registers on a loop stays out
+of the merge and is retimed on its own afterwards; the report lists these
+under `merge_dropped`, and the merged class's members under `merged`.
+Registers of the free-running class itself that lie on a loop (a register
+that holds through logic) stay where they are during the merge
+(`merge_pinned_on_loops`).
+
 Registers with a sync reset are handled through the enable mechanism
 (`rst | en`). Registers with an async reset are retimed with
 `resets=async`, the default. Registers that are never moved:
@@ -119,6 +144,62 @@ into ps for `mode=target`. Its default comes from the library:
 The flop overhead subtracted from the period is the library's worst
 clock-to-Q plus setup. This is the same figure the ABC mapping target uses.
 
+`syn.retime.delay_model: typed` (pass option `delay-model=typed`) balances
+picoseconds instead of levels:
+
+- an AND node costs `and-delay-ps`; the top AND of an XOR or MUX pattern
+  (two inverted inner ANDs over one signal pair of opposite polarities, or
+  sharing one select of opposite polarity) costs `xor-delay-ps` /
+  `mux-delay-ps` minus the inner AND, so the pattern costs one XOR / MUX
+  cell rather than two AND levels (comb-to-synth leaves no XOR or MUX node:
+  the report's `nodes_xor` / `nodes_mux` count the patterns);
+- every node adds `fanout-delay-ps` per load beyond the first on the net it
+  drives (loads seen through registers: a moved register drives what its
+  stem drove). `fanout-limit=L` assumes a buffer tree beyond L loads: the
+  term grows with the tree depth, `(L-1) x ceil(log_L loads)` loads' worth;
+- an edge from the host whose stem is a register (a fixed one, or one of
+  another class) starts at its fanout term, added to the port arrival.
+
+The flow's defaults (retime.py `typed_delays`) are the library's fastest
+AND-type (AND/NAND/OR/NOR), XOR/XNOR and 2:1 MUX cells at one load of their
+own input, and the load slope of the weakest AND-type cell (smallest input
+capacitance), each times `syn.retime.typed_factor` (default
+`retime.TYPED_FACTOR`); `syn.retime.{and,xor,mux,fanout}_delay_ps` override
+them. The report gives `period_*_ps` (and `period_*_levels` as the period
+over the AND delay).
+
+`syn.retime.rounds: N` retimes the classes N times over (coordinate
+descent: each class with the others fixed, a round that moves nothing ends
+it). One round leaves a path through two classes unbalanced: the class
+retimed first halves its span, the second halves only its own part. A
+clock-gated input rank followed by a free-running output rank (an operator
+between an enabled operand register and one pipeline stage) ends one round
+at 1/2 + 1/4 + 1/4 of the logic; the later rounds move it towards 1/3 each.
+With `emit-init` (verification) the presets a round gives its registers do
+not fix them in the next round; witness ports come from the first round.
+
+### Multipliers and adds
+
+The bit-blaster lowers what it gets. Two options decide what that is:
+
+- `syn.retime.compressor_cells`: `map-compressor-cells` (with the
+  `syn.multipliers.*` settings, e.g. `syn.multipliers.booth: radix4`) runs
+  before the retimer, so a multiplier arrives as partial products and a
+  Dadda tree of the library's full/half adder cell instances. The retimer
+  (`adder-cells`) turns each instance into a sum node and a carry node over
+  the same inputs, with the cell's delay (`fa-sum-levels` 4, `fa-carry-levels`
+  3, `ha-sum-levels` 2, `ha-carry-levels` 1), and holds the two at one lag:
+  the FEAS steps close their move sets over the pair, the blocked sets too,
+  and the min-area cut gets two equality constraints. A register crosses the
+  cell as a whole, so both nodes still read the same signals afterwards and
+  become the cell instance again. With `delay-model=typed` a cell node
+  costs its levels times `and-delay-ps`. Without it, the tree is xor/majority gates
+  that ABC maps as gates (`extract-adder-cells` can pair some of them back).
+- `syn.retime.adder_arch`: the prefix architecture of every carry-propagate
+  add the bit-blaster builds. `syn.adders.arch` acts after the retimer, so a
+  retimed module otherwise gets comb-to-synth's width heuristic: Kogge-Stone
+  above 32 bits, which is the largest of the four.
+
 ### Delay calibration
 
 `LEVEL_FACTOR` comes from circt-abc-ip-lib's pipelined blocks (`retime_sweep.py`,
@@ -138,6 +219,17 @@ is large. To meet a period, time the result and retime again for a tighter
 target. circt-abc-ip-lib's `flow/retime_target.py` does that with OpenSTA
 (target -= miss). On ASAP7, the 16x16 DW02_mult_3_stage at 500 ps met the
 period on the third run.
+
+`TYPED_FACTOR` (delay_model typed, fanout_limit 8) is calibrated the same
+way: retimed pipeline stages (min period, several rounds), the worst stage's
+OpenSTA data arrival after OpenROAD `repair_design` + `repair_timing` on the
+unplaced netlist (`syn.size.enable`), minus clock-to-Q, over the stage's
+model period. The default, 1.2, is a starting point. In such a calibration
+the typed model tracks the sized stage more tightly than the level model,
+since it sees fanout and XOR/MUX cells. Unsized and unbuffered, both models
+under-predict by a wide margin (nets with a hundred or more loads dominate
+there), so size before judging. A tech pack sets `syn.retime.typed_factor`
+/ `syn.retime.level_factor` for its own library.
 
 ## Verification
 
@@ -186,9 +278,13 @@ with clock gating off (`syn.clock_gating.enable: false`).
 - Justification is a randomized search, not SAT. A justifiable reset can
   still end up "not justified": the class then only moves forward, which is
   safe.
-- Classes are retimed one at a time, with the others fixed.
-- The level model ignores fanout and cell choice. STA after mapping is the
-  measure (see the results below).
+- Classes are retimed one at a time, with the others fixed
+  (`syn.retime.rounds` repeats that until nothing moves; with
+  `merge-enables`, a clock's free-running class and its enabled / gated
+  classes without a reset are one graph).
+- The level model ignores fanout and cell choice; the typed model adds the
+  fanout and XOR/MUX cells but not the mapper's cell covering or sizing. STA
+  after mapping is the measure (see the results below).
 
 ## Results
 

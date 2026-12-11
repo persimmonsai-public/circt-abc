@@ -672,6 +672,10 @@ def MapCompressorCells : Pass<"map-compressor-cells", "mlir::ModuleOp"> {
            "Liberty file holding the full/half-adder cells">,
     Option<"minWidth", "min-width", "unsigned", "16",
            "Only convert designs holding a comb.mul at least this wide">,
+    Option<"booth", "booth", "std::string", "\"\"",
+           "radix4: the pass's own Booth partial products (empty: CIRCT's)">,
+    Option<"boothMinWidth", "booth-min-width", "unsigned", "8",
+           "booth=radix4: narrower encoded operands keep an AND array">,
   ];
   let dependentDialects = ["hw::HWDialect", "comb::CombDialect", "datapath::DatapathDialect"];
 }
@@ -1174,7 +1178,11 @@ def RetimeRegisters : Pass<"retime-registers", "mlir::ModuleOp"> {
     or a name matching `dont-touch` stay put. Reset values of registers
     moved backward are justified from a stationary history of the original
     circuit; when none is found the class is retimed forward only. The
-    logic is converted back to comb afterwards. See
+    logic is converted back to comb afterwards. With `adder-cells`, the
+    liberty's full/half-adder instances (map-compressor-cells run before)
+    are retimed as cells: a sum node and a carry node at one lag, an
+    instance again afterwards. `adder-arch` picks the prefix architecture
+    of the carry-propagate adds the bit-blaster builds. See
     RetimeRegistersPass.cpp. OFF in the flow by default
     (`syn.retime.enable`).
   }];
@@ -1195,6 +1203,45 @@ def RetimeRegisters : Pass<"retime-registers", "mlir::ModuleOp"> {
     Option<"dontTouch", "dont-touch", "std::string", "\"\"", "Regex of fixed registers">,
     Option<"reportPath", "report", "std::string", "\"\"", "JSON report file">,
     Option<"seed", "seed", "unsigned", "1", "Justification search seed">,
+    Option<"inputArrivalPs", "input-arrival-ps", "double", "0",
+           "Arrival of every input port, ps after the clock edge">,
+    ListOption<"inputArrivals", "input-arrivals", "std::string",
+               "Per-port arrival, regex=ps (first match wins)">,
+    Option<"delayModel", "delay-model", "std::string", "\"levels\"",
+           "levels | typed (per-node ps by type plus a fanout term)">,
+    Option<"andDelayPs", "and-delay-ps", "double", "0", "typed: AND2 delay">,
+    Option<"xorDelayPs", "xor-delay-ps", "double", "0", "typed: XOR2 delay">,
+    Option<"muxDelayPs", "mux-delay-ps", "double", "0", "typed: MUX2 delay">,
+    Option<"fanoutDelayPs", "fanout-delay-ps", "double", "0",
+           "typed: delay per extra load">,
+    Option<"fanoutLimit", "fanout-limit", "unsigned", "0",
+           "typed: loads per driver before a buffer tree is assumed">,
+    Option<"rounds", "rounds", "unsigned", "1",
+           "Passes over the register classes">,
+    Option<"mergeEnables", "merge-enables", "bool", "false",
+           "Retime a clock's free-running class together with its enabled "
+           "and clock-gated classes (no reset); moved registers take the "
+           "class of their position">,
+    Option<"minArea", "min-area", "bool", "false",
+           "Minimize the register count at the reached period">,
+    Option<"minAreaWindow", "min-area-window", "int", "2",
+           "min-area: lag window around the minimum-period solution">,
+    Option<"minAreaRounds", "min-area-rounds", "int", "100",
+           "min-area: rounds of lazily added period constraints">,
+    Option<"adderCells", "adder-cells", "bool", "false",
+           "Retime the liberty's adder cell instances as cells (needs liberty)">,
+    Option<"libertyPath", "liberty", "std::string", "\"\"",
+           "adder-cells: liberty naming the adder cells">,
+    Option<"faSumLevels", "fa-sum-levels", "int", "4",
+           "adder-cells: full adder sum delay, AND levels">,
+    Option<"faCarryLevels", "fa-carry-levels", "int", "3",
+           "adder-cells: full adder carry delay, AND levels">,
+    Option<"haSumLevels", "ha-sum-levels", "int", "2",
+           "adder-cells: half adder sum delay, AND levels">,
+    Option<"haCarryLevels", "ha-carry-levels", "int", "1",
+           "adder-cells: half adder carry delay, AND levels">,
+    Option<"adderArch", "adder-arch", "std::string", "\"\"",
+           "Prefix architecture of the bit-blasted carry-propagate adds">,
   ];
   let dependentDialects = ["hw::HWDialect", "comb::CombDialect",
                            "seq::SeqDialect", "synth::SynthDialect"];
@@ -1331,6 +1378,25 @@ def ResubMapped : Pass<"resub-mapped", "mlir::ModuleOp"> {
     project convention; CEC-gate it like any other netlist change.
   }];
   let constructor = "circt_abc::createResubMappedPass()";
+}
+
+def ExtractAdderCells : Pass<"extract-adder-cells", "mlir::ModuleOp"> {
+  let summary = "Replace full adders (a sum and a carry over the same three "
+                "bits) in single-bit logic with two-output adder cells";
+  let description = [{
+    For retimed modules (`retime-registers` lowers a module to single-bit
+    logic, so `map-compressor-cells` has no `comb.mul` left to work on):
+    every i1 and/or/xor/mux node gets its cuts of up to three leaves with
+    their truth tables; a node computing a^b^c (or its complement) and a
+    node computing majority(a, b, c) under some input polarity over the same
+    leaves become one full adder cell instance (inverters where the polarity needs
+    them), with `half-adders=true` also a^b with (a^pa)&(b^pb) a half adder cell. The
+    cells are the liberty's cheapest full and half adder, found by function.
+    Exact by construction: each replaced node computes the same function of
+    the same leaves. OFF by default (`enable=true`); the flow runs it right
+    after retime-registers with `syn.retime.adder_cells`.
+  }];
+  let constructor = "circt_abc::createExtractAdderCellsPass()";
 }
 
 def FuseHalfAdders : Pass<"fuse-half-adders", "mlir::ModuleOp"> {

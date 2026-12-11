@@ -958,6 +958,25 @@ def sdc_for(period_ps: float, clock: str, false_from: Sequence[str] = (),
                       for p in false_from))
 
 
+def sta_problems(stdout: str, flavour_re: str):
+    """OpenSTA output lines that make a swap untrustworthy, and the hard
+    macros it linked as black boxes. A module that is not found is a missing
+    standard cell (an error: its arcs would be missing) when its name carries
+    a VT flavour (`flavour_re`); otherwise it is a macro (an SRAM, ...) that
+    the swap's libraries do not hold: its pins end and start paths, and the
+    cells around it are swapped as usual."""
+    bad, macros = [], set()
+    fre = re.compile(flavour_re) if flavour_re else None
+    for l in stdout.splitlines():
+        m = re.search(r"module (\S+) not found", l)
+        if m and fre is not None and not fre.search(m.group(1)):
+            macros.add(m.group(1))
+            continue
+        if l.startswith("Error") or re.search(r"not found|black box", l):
+            bad.append(l)
+    return bad, macros
+
+
 def swap(netlist: Path, top: str, out: Path, libs: Sequence[Path],
          tokens: Sequence[str], flavour_re: str, sdc_text: str,
          paths: int = 200, max_iter: int = 30, recover: bool = True,
@@ -1070,11 +1089,14 @@ def swap(netlist: Path, top: str, out: Path, libs: Sequence[Path],
             raise VtSwapError(f"vt_swap: OpenSTA failed ({p.returncode}):\n"
                               f"{p.stdout[-3000:]}\n{p.stderr[-3000:]}")
         lines = record.read_text().splitlines()
-    bad = [l for l in p.stdout.splitlines()
-           if l.startswith("Error") or re.search(r"not found|black box", l)]
+    bad, macros = sta_problems(p.stdout, flavour_re)
     if bad:
         raise VtSwapError("vt_swap: OpenSTA reported:\n"
                           + "\n".join(bad[:10]))
+    if macros:
+        print(f"[vt_swap] {len(macros)} hard macro(s) without a liberty in the swap's "
+              f"libraries, timed as black boxes: {', '.join(sorted(macros)[:5])}"
+              + (" ..." if len(macros) > 5 else ""))
     res = {"start": None, "fixed": None, "end": None, "iterations": [],
            "up": [], "down": []}
     if wire_model is not None:

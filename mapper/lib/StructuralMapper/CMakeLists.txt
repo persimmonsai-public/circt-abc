@@ -9,6 +9,7 @@ add_mlir_library(CirctAbcStructuralMapper
   MapShellLogicPass.cpp
   RemoveIdentityBuffersPass.cpp
   FuseHalfAddersPass.cpp
+  ExtractAdderCellsPass.cpp
   MapAdderChainsPass.cpp
   ResubMappedPass.cpp
   LimitFanoutPass.cpp
