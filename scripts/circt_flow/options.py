@@ -47,7 +47,7 @@ LEGACY_ENV_REMOVED_IN = 14
 # procedure bumps it with every public release (doc/options.md, "Release
 # procedure"); tests/test_options.py fails once it reaches
 # LEGACY_ENV_REMOVED_IN while any option still has a legacy variable.
-CURRENT_RELEASE = 14
+CURRENT_RELEASE = 15
 
 LEGACY_PREFIXES = ("CIRCT_FLOW_", "CIRCT_VT_")
 
