@@ -1,0 +1,13 @@
+# For retimed datapath blocks (syn.retime.enable): the reduced recipe without
+# &deepsyn / &dch with dc2 run level-preserving (-l).
+# Plain dc2 rewrites for node count and folds the prefix/compare networks the
+# retimer's lowering builds back into carry chains: a restoring divider row
+# can become a long ripple of carry gates, which no sizing recovers. dc2 -l
+# keeps the AIG depth, and the mapped depth with it, for some extra cells;
+# dropping dc2 altogether times about the same but costs many more cells.
+# &resub is a stub in this ABC and scorr finds nothing in such residuals, so
+# neither is kept.
+# Use with: --abc-script-file recipes/retimed_dc2l.abc  (or flow.abc_script_file)
+strash; dc2 -l
+strash; &get -n; &nf -C 32 -D {period}; &put
+strash; &get -n; &nf -D {period}; &put

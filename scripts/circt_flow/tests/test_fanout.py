@@ -226,3 +226,100 @@ def test_power_flow_modules_see_bundle_pins():
     out_off, per_off = fanout.buffer_modules(text, "top", {"top": "R"}, {"R": cells}, off)
     assert per_on["top"]["nets"] == 1 and out_on != text
     assert per_off == {} and out_off == text
+
+
+# Loads read through `assign` aliases (sv2v writes buses built by concatenation)
+def _alias_netlist(n, assign, load_net, extra_wires=()):
+    lines = ["module top (clk, a);", "  input clk;", "  input a;", "  wire hot;", "  wire g;"]
+    lines += list(extra_wires)
+    lines += [f"  wire o{i};" for i in range(n)]
+    lines.append("  DFF src (.CK(clk), .D(a), .Q(hot));")
+    lines.append("  INV drv (.A(hot), .Y(g));")
+    lines.append(assign)
+    lines += [f"  INV \\u_x/g{i}  (.A({load_net}), .Y(o{i}));" for i in range(n)]
+    lines.append("endmodule")
+    return "\n".join(lines) + "\n"
+
+
+def _reached_from(out, inst, net):
+    """Every INV load reaches `inst`'s output through buffers only (after resolving the aliases)."""
+    drv, ld, cell = _graph(out)
+    alias = fanout.assign_aliases(out)
+    for k in list(ld):
+        src = alias.get(fanout._canon(k), fanout._canon(k))
+        if src != k:
+            ld.setdefault(src, []).extend(ld.pop(k))
+    loads = [i for i in cell if cell[i] == "INV" and i != inst]
+    for l in loads:
+        n_ = next(k for k, v in ld.items() if l in v)
+        while drv.get(n_) != inst:
+            b = drv[n_]
+            assert cell[b] == "BUF"
+            n_ = next(k for k, v in ld.items() if b in v)
+    return drv, ld
+
+
+def test_loads_through_a_bus_concatenation_are_buffered():
+    text = _alias_netlist(40, "  assign bus = {o0, g, 1'b0};", "bus[1]", ["  wire [2:0] bus;"])
+    out, st = fanout.buffer_fanout(text, CELLS, "BUF", "A", "Y", 8)
+    assert st.nets == 1 and st.worst_fanout == 40 and st.buffers > 0
+    assert "assign bus = {o0, g, 1'b0};" in out             # the alias stays; only cell pins move
+    drv, ld = _reached_from(out, "drv", "g")
+    assert all(len(v) <= 8 for v in ld.values())
+
+
+def test_alias_chain_and_part_selects():
+    wires = ["  wire [3:0] w;", "  wire [7:0] v;", "  wire x;"]
+    assign = "  assign w = {g, 3'b101};\n  assign v = {w[3:2], 6'h0};\n  assign x = v[7];"
+    text = _alias_netlist(20, assign, "x", wires)
+    out, st = fanout.buffer_fanout(text, CELLS, "BUF", "A", "Y", 8)
+    assert st.nets == 1 and st.worst_fanout == 20
+    assert fanout.assign_aliases(text)["x"] == "g"
+
+
+def test_replication_and_whole_bus_elements():
+    wires = ["  wire [1:0] p;", "  wire [5:0] q;"]
+    assign = "  assign p = {g, a};\n  assign q = {2{p}, 2'b11};"
+    al = fanout.assign_aliases(_alias_netlist(1, assign, "q[4]", wires))
+    assert (al["q[5]"], al["q[4]"], al["q[3]"], al["q[2]"]) == ("g", "a", "g", "a") and "q[0]" not in al
+
+
+def test_escaped_driver_names_keep_their_blank():
+    text = ("module top (clk, a);\n  input clk;\n  input a;\n  wire [1:0] b;\n" +
+            "".join(f"  wire o{i};\n" for i in range(12)) +
+            "  DFF \\s/rc  (.CK(clk), .D(a), .Q(\\h/n ));\n  assign b = {\\h/n , a};\n" +
+            "".join(f"  INV l{i} (.A(b[1]), .Y(o{i}));\n" for i in range(12)) + "endmodule\n")
+    out, st = fanout.buffer_fanout(text, CELLS, "BUF", "A", "Y", 4)
+    assert st.nets == 1 and st.worst_fanout == 12
+    assert re.search(r"\(\.A\(\\h/n \)", out)                # a buffer fed by the escaped net, blank kept
+
+
+def test_an_assign_with_logic_is_not_an_alias():
+    al = fanout.assign_aliases("  wire [1:0] b;\n  assign b = {g & a, a};\n  assign c = ~g;\n")
+    assert al == {}
+
+
+def test_stage_buffers_a_hierarchical_netlist_per_module(tmp_path, monkeypatch):
+    """The flow stage on a block netlist that keeps its outlined residual
+    module (not flat): each module is buffered on its own instead of the
+    stage failing."""
+    from circt_flow import intent, profile
+    res = ["module top_residual (x, y);", "  input x;", "  output y;"]
+    res += [f"  INV r{i} (.A(x), .Y());" for i in range(20)]
+    res += ["  INV o (.A(x), .Y(y));", "endmodule"]
+    top = ["module top (clk, a, q);", "  input clk;", "  input a;", "  output q;",
+           "  wire t;", "  DFF s (.CK(clk), .D(a), .Q(t));",
+           "  top_residual u_residual (.x(t), .y(q));", "endmodule"]
+    synth = tmp_path / "1_synth"
+    synth.mkdir()
+    nl = synth / "top_openroad.v"
+    nl.write_text("\n".join(res + top) + "\n")
+    monkeypatch.setattr(profile, "load", lambda p: SimpleNamespace(libs_at=lambda rail=None: []))
+    monkeypatch.setattr(intent, "liberty_cells", lambda libs, only=None: CELLS)
+    cfg = SimpleNamespace(openroad_netlist=nl, out_dir=tmp_path, synth_dir=synth,
+                          design=SimpleNamespace(profile="p", rail=None, top_module="top"))
+    rec = fanout.run(cfg, fanout.FanoutSpec(cell="BUF", max_fanout=8))
+    assert rec["nets"] == 1 and rec["buffers"] >= 3
+    out = nl.read_text()
+    assert out.count("BUF fob_b") == rec["buffers"]
+    assert (synth / "top_prebuf_openroad.v").read_text().count("BUF") == 0

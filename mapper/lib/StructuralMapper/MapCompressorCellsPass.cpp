@@ -48,6 +48,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace mlir;
@@ -542,6 +543,214 @@ static unsigned flattenAddsIntoCompress(ModuleOp top, bool gating,
   return flattened;
 }
 
+
+// `booth=radix4`: every comb.mul (not a squarer) becomes its own partial
+// product rows, one datapath.compress over them and the final comb.add,
+// before CIRCT's lowering would build them. Against CIRCT's partial
+// products this
+//  - encodes the operand with fewer significant bits (leading known zeros
+//    removed), so a multiplier written as a zero-extended W x n product
+//    gets ceil((n+1)/2) rows of n'+1 bits, where CIRCT encodes the
+//    right-hand operand at its full width or, below 16 bits, uses an AND
+//    array of n rows;
+//  - does not sign-extend the rows to the full width: each row's sign is
+//    one complemented bit at the row's top and all the -2^k terms are
+//    summed into one constant row (the textbook sign-extension
+//    elimination), where CIRCT pads every row with copies of its sign;
+//  - takes a constant operand in canonical signed digits (rows only for
+//    the nonzero digits, about a third of the bits).
+// Encoded operands narrower than `booth-min-width` keep an AND array (the
+// digit selection costs more than the rows it saves). Values are unsigned
+// modulo 2^W like comb.mul; a sign-extended operand is simply wide.
+namespace {
+struct RowBuilder {
+  OpBuilder &b;
+  Location loc;
+  unsigned W;
+  SmallVector<SmallVector<Value, 8>> col;
+  APInt konst;
+  Value one, zero;
+  RowBuilder(OpBuilder &b, Location loc, unsigned W)
+      : b(b), loc(loc), W(W), col(W), konst(W, 0) {
+    one = hw::ConstantOp::create(b, loc, APInt(1, 1));
+    zero = hw::ConstantOp::create(b, loc, APInt(1, 0));
+  }
+  static std::optional<bool> constBit(Value v) {
+    if (auto k = v.getDefiningOp<hw::ConstantOp>())
+      return !k.getValue().isZero();
+    return std::nullopt;
+  }
+  void addBit(unsigned c, Value v) {
+    if (c >= W)
+      return;
+    if (auto k = constBit(v)) {
+      if (*k)
+        konst += APInt::getOneBitSet(W, c);
+      return;
+    }
+    col[c].push_back(v);
+  }
+  void addConst(const APInt &v) { konst += v; }
+  Value notV(Value v) {
+    if (auto k = constBit(v))
+      return *k ? zero : one;
+    return b.createOrFold<comb::XorOp>(loc, v, one, true);
+  }
+  // + (neg ? -m : m) << shift, m = the n bits `mag` (n = mag.size()).
+  void addSignedRow(ArrayRef<Value> mag, unsigned shift, Value neg) {
+    unsigned n = mag.size();
+    auto kneg = constBit(neg);
+    if (kneg && !*kneg) {
+      for (unsigned j = 0; j < n; ++j)
+        addBit(shift + j, mag[j]);
+      return;
+    }
+    // x = mag ^ neg; value = x + neg - neg*2^n
+    //                      = x + neg + ~neg*2^n - 2^n.
+    for (unsigned j = 0; j < n; ++j)
+      addBit(shift + j,
+             kneg ? notV(mag[j])
+                  : b.createOrFold<comb::XorOp>(loc, mag[j], neg, true));
+    addBit(shift, neg);
+    addBit(shift + n, notV(neg));
+    if (shift + n < W)
+      konst -= APInt::getOneBitSet(W, shift + n);
+  }
+  // The rows of the columns (r-th bit of every column) plus the constant.
+  SmallVector<Value> rows() {
+    SmallVector<Value> out;
+    size_t h = 0;
+    for (auto &c : col)
+      h = std::max(h, c.size());
+    for (size_t r = 0; r < h; ++r) {
+      SmallVector<Value> msb;
+      for (int j = W - 1; j >= 0; --j)
+        msb.push_back(r < col[j].size() ? col[j][r] : zero);
+      out.push_back(W == 1 ? msb[0]
+                           : b.createOrFold<comb::ConcatOp>(loc, msb));
+    }
+    if (!konst.isZero())
+      out.push_back(hw::ConstantOp::create(b, loc, konst));
+    return out;
+  }
+};
+} // namespace
+
+static unsigned significantBits(Value v) {
+  unsigned w = v.getType().getIntOrFloatBitWidth();
+  return w - std::min(w, comb::computeKnownBits(v).countMinLeadingZeros());
+}
+
+static unsigned lowerMulsRadix4(ModuleOp top, unsigned boothMinWidth) {
+  SmallVector<comb::MulOp> muls;
+  for (auto hwmod : top.getOps<hw::HWModuleOp>())
+    hwmod.walk([&](comb::MulOp m) {
+      if (m.getNumOperands() == 2 && m.getOperand(0) != m.getOperand(1) &&
+          isa<IntegerType>(m.getType()))
+        muls.push_back(m);
+    });
+  unsigned n = 0;
+  for (comb::MulOp mul : muls) {
+    OpBuilder b(mul);
+    Location loc = mul.getLoc();
+    unsigned W = mul.getType().getIntOrFloatBitWidth();
+    Value a = mul.getOperand(0), x = mul.getOperand(1);
+    RowBuilder rb(b, loc, W);
+    auto bitsOf = [&](Value v, unsigned cnt) {
+      SmallVector<Value> bits;
+      for (unsigned j = 0; j < cnt; ++j)
+        bits.push_back(b.createOrFold<comb::ExtractOp>(loc, b.getI1Type(), v,
+                                                        j));
+      return bits;
+    };
+    auto ka = a.getDefiningOp<hw::ConstantOp>(),
+         kx = x.getDefiningOp<hw::ConstantOp>();
+    if (ka && kx)
+      continue;
+    if (ka || kx) {
+      // Canonical signed digits of the constant: row per nonzero digit.
+      APInt k = (ka ? ka : kx).getValue();
+      Value v = ka ? x : a;
+      unsigned nv = std::max(1u, significantBits(v));
+      SmallVector<Value> vb = bitsOf(v, std::min(nv, W));
+      APInt rem = k.zext(W + 2);
+      for (unsigned i = 0; i < W && !rem.isZero(); ++i) {
+        if (!rem[i])
+          continue;
+        // digit +1 if the next bit is 0, else -1 (and carry).
+        bool negD = rem[i + 1];
+        if (negD)
+          rem += APInt::getOneBitSet(W + 2, i);
+        else
+          rem -= APInt::getOneBitSet(W + 2, i);
+        unsigned cnt = std::min<unsigned>(vb.size(), W - i);
+        rb.addSignedRow(ArrayRef<Value>(vb).take_front(cnt), i,
+                        negD ? rb.one : rb.zero);
+      }
+    } else {
+      unsigned na = significantBits(a), nx = significantBits(x);
+      if (nx > na) {
+        std::swap(a, x);
+        std::swap(na, nx);
+      }
+      // x (nx bits) is encoded, a (na bits) is selected.
+      na = std::max(1u, std::min(na, W));
+      nx = std::max(1u, std::min(nx, W));
+      SmallVector<Value> ab = bitsOf(a, na);
+      SmallVector<Value> xb = bitsOf(x, nx);
+      if (nx < boothMinWidth) {
+        for (unsigned i = 0; i < nx; ++i) {
+          SmallVector<Value> row;
+          for (unsigned j = 0; j < na && i + j < W; ++j)
+            row.push_back(
+                b.createOrFold<comb::AndOp>(loc, ab[j], xb[i], true));
+          rb.addSignedRow(row, i, rb.zero);
+        }
+      } else {
+        auto xbit = [&](int i) -> Value {
+          return (i < 0 || i >= (int)nx) ? rb.zero : xb[i];
+        };
+        for (unsigned k = 0; 2 * k < nx + 1 && 2 * k < W; ++k) {
+          Value b2 = xbit(2 * k + 1), b1 = xbit(2 * k), b0 = xbit(2 * k - 1);
+          Value oneSel = b.createOrFold<comb::XorOp>(loc, b1, b0, true);
+          Value t1 = b.createOrFold<comb::AndOp>(
+              loc, ValueRange{rb.notV(b2), b1, b0}, true);
+          Value t2 = b.createOrFold<comb::AndOp>(
+              loc, ValueRange{b2, rb.notV(b1), rb.notV(b0)}, true);
+          Value twoSel = b.createOrFold<comb::OrOp>(loc, t1, t2, true);
+          SmallVector<Value> mag;
+          unsigned cnt = std::min(na + 1, W - 2 * k);
+          for (unsigned j = 0; j < cnt; ++j) {
+            Value aj = j < na ? ab[j] : rb.zero;
+            Value ajm1 = j >= 1 ? ab[j - 1] : rb.zero;
+            Value s1 = b.createOrFold<comb::AndOp>(loc, oneSel, aj, true);
+            Value s2 = b.createOrFold<comb::AndOp>(loc, twoSel, ajm1, true);
+            mag.push_back(b.createOrFold<comb::OrOp>(loc, s1, s2, true));
+          }
+          rb.addSignedRow(mag, 2 * k, b2);
+        }
+      }
+    }
+    SmallVector<Value> rows = rb.rows();
+    Value prod;
+    if (rows.empty())
+      prod = hw::ConstantOp::create(b, loc, APInt(W, 0));
+    else if (rows.size() == 1)
+      prod = rows[0];
+    else if (rows.size() == 2)
+      prod = comb::AddOp::create(b, loc, rows[0], rows[1], true);
+    else {
+      auto comp = datapath::CompressOp::create(b, loc, rows, 2);
+      prod = comb::AddOp::create(b, loc, comp.getResult(0), comp.getResult(1),
+                                 true);
+    }
+    mul.getResult().replaceAllUsesWith(prod);
+    mul.erase();
+    ++n;
+  }
+  return n;
+}
+
 struct MapCompressorCellsPass
     : public PassWrapper<MapCompressorCellsPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MapCompressorCellsPass)
@@ -563,6 +772,8 @@ struct MapCompressorCellsPass
     flattenAdds = other.flattenAdds.getValue();
     flattenGated = other.flattenGated.getValue();
     flattenMaxTerms = other.flattenMaxTerms.getValue();
+    booth = other.booth.getValue();
+    boothMinWidth = other.boothMinWidth.getValue();
   }
 
   StringRef getArgument() const final { return "map-compressor-cells"; }
@@ -661,6 +872,19 @@ struct MapCompressorCellsPass
                      "many bits wide (narrower ones "
                      "stay ADDF ripple chains); 0 = every width"),
       llvm::cl::init(0)};
+  Option<std::string> booth{
+      *this, "booth",
+      llvm::cl::desc("Partial products: empty = CIRCT's (Booth at >= 16 "
+                     "bits, rows sign-extended to the full width); radix4 = "
+                     "this pass's own: radix-4 Booth on the operand with "
+                     "fewer significant bits, sign-extension elimination, "
+                     "canonical signed digits for a constant operand"),
+      llvm::cl::init("")};
+  Option<unsigned> boothMinWidth{
+      *this, "booth-min-width",
+      llvm::cl::desc("booth=radix4: encoded operands narrower than this keep "
+                     "an AND array"),
+      llvm::cl::init(8)};
   Option<bool> prefixFinalAdder{
       *this, "prefix-final-adder",
       llvm::cl::desc("Build each tree's final two-row add as a Brent-Kung "
@@ -1081,6 +1305,14 @@ struct MapCompressorCellsPass
                "around it (lower or remove it first)";
         return signalPassFailure();
       }
+    }
+    if (booth.getValue() == "radix4") {
+      unsigned n = lowerMulsRadix4(top, boothMinWidth.getValue());
+      llvm::errs() << "[map-compressor-cells] booth=radix4: " << n
+                   << " multiplier(s) given their own partial products\n";
+    } else if (!booth.getValue().empty()) {
+      top.emitError("map-compressor-cells: booth= takes radix4 or nothing");
+      return signalPassFailure();
     }
     // comb -> datapath, then datapath -> comb with the compress ops kept.
     {

@@ -470,6 +470,50 @@ OPTIONS: Tuple[Option, ...] = (
     _o("syn.retime.node_delay_ps", "float", None,
        "delay of one and-inverter level (default: the library's NAND2 at fanout 3 x retime.LEVEL_FACTOR)",
        unit="ps", range=(0, None), binds=PassOption("retime-registers", "node-delay-ps")),
+    _o("syn.retime.level_factor", "float", None,
+       "mapped delay of one and-inverter level over the library NAND2 at fanout 3, for the default "
+       "syn.retime.node_delay_ps (default retime.LEVEL_FACTOR; a tech pack calibrates it)",
+       range=(0, None)),
+    _o("syn.retime.typed_factor", "float", None,
+       "delay_model typed: mapped delay over the model's library-cell delays, for the default per-type "
+       "and fanout delays (default retime.TYPED_FACTOR; a tech pack calibrates it)",
+       range=(0, None)),
+    _o("syn.retime.delay_model", "str", "levels",
+       "levels: unit and-inverter levels of syn.retime.node_delay_ps (XOR/MUX = 2); typed: "
+       "per-node delays in ps by node type (AND, XOR, MUX) plus a fanout term per extra load, "
+       "from the library's fastest AND/XOR/MUX cells x retime.TYPED_FACTOR unless set below",
+       choices=("levels", "typed"), binds=PassOption("retime-registers", "delay-model")),
+    _o("syn.retime.and_delay_ps", "float", None,
+       "delay_model typed: a two-input AND node at one load (default: the library's)",
+       unit="ps", range=(0, None), binds=PassOption("retime-registers", "and-delay-ps")),
+    _o("syn.retime.xor_delay_ps", "float", None,
+       "delay_model typed: a two-input XOR node at one load (default: the library's)",
+       unit="ps", range=(0, None), binds=PassOption("retime-registers", "xor-delay-ps")),
+    _o("syn.retime.mux_delay_ps", "float", None,
+       "delay_model typed: a 2:1 MUX node at one load (default: the library's)",
+       unit="ps", range=(0, None), binds=PassOption("retime-registers", "mux-delay-ps")),
+    _o("syn.retime.fanout_delay_ps", "float", None,
+       "delay_model typed: extra delay per load beyond the first on the net a node or register "
+       "drives (default: the library AND cell's slope)",
+       unit="ps", range=(0, None), binds=PassOption("retime-registers", "fanout-delay-ps")),
+    _o("syn.retime.fanout_limit", "int", 0,
+       "delay_model typed: loads per driver before a buffer tree is assumed (the fanout term "
+       "then grows with the tree depth); 0: linear in the load count (an unbuffered netlist)",
+       range=(0, None), binds=PassOption("retime-registers", "fanout-limit")),
+    _o("syn.retime.rounds", "int", 1,
+       "passes over the register classes: each class is retimed with the others fixed, so a "
+       "later round re-balances a class against where the others moved (several pipeline ranks "
+       "in different classes, e.g. a clock-gated input register and free-running stages)",
+       range=(1, None), binds=PassOption("retime-registers", "rounds")),
+    _o("syn.retime.input_arrival_ps", "float", 0.0,
+       "arrival of every input port of a retimed module, ps after the clock edge (the logic outside "
+       "that drives it): paths from a port start there, so the first registers sit nearer the inputs",
+       unit="ps", range=(0, None), binds=PassOption("retime-registers", "input-arrival-ps")),
+    _o("syn.retime.input_arrivals", "str", None,
+       "per-port arrivals, comma separated regex=ps (searched in the port name, first match wins; "
+       "ports matching none get syn.retime.input_arrival_ps); a regex holds no spaces, commas or braces",
+       unit="ps", pattern=r"\s*[^\s,{}]+=[0-9]+(\.[0-9]*)?\s*(,\s*[^\s,{}]+=[0-9]+(\.[0-9]*)?\s*)*",
+       binds=PassOption("retime-registers", "input-arrivals")),
     _o("syn.retime.resets", "str", "async",
        "none: leave registers with an async reset in place; async: retime them too "
        "(reset values of backward moves are justified, else forward moves only)",
@@ -478,6 +522,13 @@ OPTIONS: Tuple[Option, ...] = (
        "recognise hold-mux enables (and folded sync resets) as register classes; off, "
        "an enabled register's self-loop keeps it in place",
        binds=PassOption("retime-registers", "enables")),
+    _o("syn.retime.merge_enables", "bool", False,
+       "retime a clock's free-running registers together with its enabled and clock-gated "
+       "registers (no reset): an enabled register moved into the logic keeps its enable or "
+       "gated clock (the class of its register position), so an enable-gated input stage and "
+       "the free-running pipeline after it share the logic as one set of ranks; classes whose "
+       "positions are ambiguous (FIFO words, registers on a loop) stay separate",
+       binds=PassOption("retime-registers", "merge-enables")),
     _o("syn.retime.datapath", "bool", True,
        "lower arithmetic as compressor trees before bit-blasting",
        binds=PassOption("retime-registers", "use-datapath")),
@@ -485,6 +536,20 @@ OPTIONS: Tuple[Option, ...] = (
        "largest register count of a class after retiming as a multiple of before "
        "(0: no limit); a longer period is used to stay under it",
        range=(0, None), binds=PassOption("retime-registers", "max-reg-growth")),
+    _o("syn.retime.min_area", "bool", False,
+       "after reaching the period, move the registers to where the fewest are needed at that "
+       "period (minimum-area retiming with fanout sharing): cuts land at narrow points instead "
+       "of inside wide logic such as multiplier compressor trees",
+       binds=PassOption("retime-registers", "min-area")),
+    _o("syn.retime.min_area_window", "int", 2,
+       "syn.retime.min_area: how many cycles a node's lag may move from the minimum-period "
+       "retiming (larger: more freedom, a larger cut problem)",
+       range=(1, 8), binds=PassOption("retime-registers", "min-area-window")),
+    _o("syn.retime.min_area_rounds", "int", 100,
+       "syn.retime.min_area: rounds of lazily added period constraints before giving up (the "
+       "minimum-period retiming is kept then); with delay_model typed a large class can need "
+       "more than the default",
+       range=(1, 100000), binds=PassOption("retime-registers", "min-area-rounds")),
     _o("syn.retime.dont_touch", "str", None,
        "regex: registers whose (inlined) name matches never move",
        binds=PassOption("retime-registers", "dont-touch")),
@@ -507,6 +572,71 @@ OPTIONS: Tuple[Option, ...] = (
        "inlined, bit-blasted form (the lowering, not the moves; arithmetic makes "
        "this SAT-hard, e.g. multipliers against compressor trees)",
        binds=StageParam("structural_mapping", "retime.verify")),
+    _o("syn.retime.adder_cells", "bool", False,
+       "after retiming, full adders in the bit-level logic (a sum and a carry over the same three "
+       "bits) become the library's full adder cells, which ABC cannot emit (extract-adder-cells)",
+       binds=PassSwitch("extract-adder-cells"), requires=(("syn.retime.enable", True),)),
+    _o("syn.retime.compressor_cells", "bool", False,
+       "multipliers become Booth partial products and a Dadda tree of the library's full/half adder cells "
+       "before retiming (map-compressor-cells with the syn.multipliers.* settings), and the retimer "
+       "moves registers across each cell as a whole, so the tree stays cells",
+       binds=PassOption("retime-registers", "adder-cells"), requires=(("syn.retime.enable", True),)),
+    _o("syn.retime.adder_arch", "choice", None,
+       "prefix architecture of the carry-propagate adds the retimer's bit-blaster builds (unset: "
+       "comb-to-synth's width heuristic, Kogge-Stone above 32 bits); syn.adders.arch does not reach "
+       "them because retiming bit-blasts first",
+       choices=("RIPPLE-CARRY", "SKLANSKEY", "BRENT-KUNG", "KOGGE-STONE"),
+       binds=PassOption("retime-registers", "adder-arch"), requires=(("syn.retime.enable", True),)),
+    _o("syn.retime.half_adder_cells", "bool", False,
+       "with syn.retime.adder_cells: also xor2/and2 pairs as half adder cells",
+       binds=PassOption("extract-adder-cells", "half-adders"),
+       requires=(("syn.retime.enable", True), ("syn.retime.adder_cells", True))),
+    # ---------------- syn.size: gate sizing on the unplaced netlist (size.py)
+    _o("syn.size.enable", "bool", False,
+       "OpenROAD repair_design + repair_timing on the unplaced mapped netlist (negligible wire RC; "
+       "constants held by tie cells while it runs); the unsized netlist is kept as "
+       "<top>_presize_openroad.v",
+       binds=StageParam("fanout", "size.py")),
+    _o("syn.size.lef", "str", None,
+       "LEF files or globs, comma separated, tech LEF first (the resizer only uses cells it has "
+       "a LEF master for)",
+       binds=StageParam("fanout", "size.py read_lef"), requires=(("syn.size.enable", True),)),
+    _o("syn.size.dont_use", "str", None,
+       "cell-name patterns the sizer must not choose, besides the profile's dont_use",
+       binds=StageParam("fanout", "size.py set_dont_use"), requires=(("syn.size.enable", True),)),
+    _o("syn.size.sdc", "path", None,
+       "SDC the sizer works against (default: the tightest mode's, as vt_swap)",
+       binds=StageParam("fanout", "size.py read_sdc"), requires=(("syn.size.enable", True),)),
+    _o("syn.size.repair_design", "bool", True,
+       "run repair_design (slew, capacitance, fanout) before repair_timing",
+       binds=StageParam("fanout", "size.py repair_design"), requires=(("syn.size.enable", True),)),
+    _o("syn.size.max_fanout", "int", None,
+       "set_max_fanout for repair_design (unset: the liberty limits only)",
+       range=(1, None), binds=StageParam("fanout", "size.py set_max_fanout"),
+       requires=(("syn.size.enable", True),)),
+    _o("syn.size.repair_tns", "int", 100,
+       "repair_timing -repair_tns: percent of the failing endpoints worked on (-1: no repair_timing)",
+       unit="%", range=(-1, 100), binds=StageParam("fanout", "size.py repair_timing"),
+       requires=(("syn.size.enable", True),)),
+    _o("syn.size.max_passes", "int", 1000, "repair_timing -max_passes",
+       range=(1, None), binds=StageParam("fanout", "size.py repair_timing"),
+       requires=(("syn.size.enable", True),)),
+    _o("syn.size.rounds", "int", 1,
+       "repair_timing rounds: each further round works the endpoints still failing (one round stops at the "
+       "worst endpoint it cannot improve)",
+       range=(1, None), binds=StageParam("fanout", "size.py repair_timing"),
+       requires=(("syn.size.enable", True),)),
+    _o("syn.size.effort", "choice", None,
+       "repair_timing -effort (newer OpenROAD only; unset: its default)",
+       choices=("low", "medium", "high"), binds=StageParam("fanout", "size.py repair_timing"),
+       requires=(("syn.size.enable", True),)),
+    _o("syn.size.image", "str", None,
+       "docker image OpenROAD runs in (unset: the ORFS image; empty: syn.size.openroad runs directly)",
+       binds=StageParam("fanout", "size.py"), requires=(("syn.size.enable", True),),
+       empty_is_value=True),
+    _o("syn.size.openroad", "str", None,
+       "OpenROAD binary (inside the image; unset: the ORFS install's)",
+       binds=StageParam("fanout", "size.py"), requires=(("syn.size.enable", True),)),
     _flag("syn.cleanup.narrow_ext_mul",
           "narrow-extended-multiplies", "enable-narrow-extended-multiplies",
           "sign-extended multiply -> zero-extended multiply plus correction"),
@@ -516,6 +646,14 @@ OPTIONS: Tuple[Option, ...] = (
     _flag("syn.cleanup.narrow_whole_value_reads",
           "narrow-whole-value-reads", None,
           "break word-level false cycles before outlining", default=True),
+    _flag("syn.cleanup.flatten_hierarchy",
+          "hw-flatten-modules", None,
+          "inline every private module before stage 1, so constants and dead logic across module "
+          "boundaries reach the register passes (one module: no per-module reuse)"),
+    _o("syn.cleanup.sweep_dead_cells", "bool", False,
+       "after mapping, remove library cells whose outputs reach no live endpoint (registers ABC left "
+       "unread, their clock gates and next-state logic)",
+       binds=StageParam("syn_map", "sweep.py")),
     _flag("syn.cleanup.localize_rmw",
           "localize-dynamic-rmw", None,
           "per-entry lowering of dynamic-index read-modify-writes (stage 1)", default=True),
@@ -563,6 +701,13 @@ OPTIONS: Tuple[Option, ...] = (
     _flag("syn.multipliers.flatten_gated",
           "map-compressor-cells", "flatten-gated",
           "with flatten_adds: also flatten mux(c, sum, 0) gating", default=True),
+    _o("syn.multipliers.booth", "choice", None,
+       "partial products: radix4 = the pass's own radix-4 Booth (operand with fewer significant bits "
+       "encoded, sign-extension elimination, canonical signed digits for a constant); unset = CIRCT's",
+       choices=("radix4",), binds=PassOption("map-compressor-cells", "booth")),
+    _o("syn.multipliers.booth_min_width", "int", None,
+       "with booth radix4: encoded operands narrower than this keep an AND array (pass default 8)",
+       unit="bits", range=(1, None), binds=PassOption("map-compressor-cells", "booth-min-width")),
     _flag("syn.multipliers.prefix_final_adder",
           "map-compressor-cells", "prefix-final-adder", "final two-row add as a Brent-Kung prefix network of cells"),
     _flag("syn.multipliers.gate_compressors",
@@ -921,6 +1066,8 @@ def _req(names, *pairs):
 
 
 _req("syn.mux.priority_min_width", ("syn.mux.priority_decode", True))
+_req("syn.multipliers.booth", ("syn.multipliers.cells", True))
+_req("syn.multipliers.booth_min_width", ("syn.multipliers.cells", True), ("syn.multipliers.booth", "radix4"))
 _req("syn.multipliers.min_width syn.multipliers.merge_adds syn.multipliers.flatten_adds "
      "syn.multipliers.prefix_final_adder syn.multipliers.gate_compressors "
      "syn.multipliers.cell_stages syn.multipliers.tree syn.multipliers.nand_pp "
@@ -962,8 +1109,16 @@ _req("syn.abc.partition.isolate_each", ("_partitions", 2),
 
 _req("syn.retime.modules syn.retime.mode syn.retime.target_ps syn.retime.node_delay_ps "
      "syn.retime.resets syn.retime.enables syn.retime.datapath syn.retime.max_reg_growth "
+     "syn.retime.input_arrival_ps syn.retime.input_arrivals "
+     "syn.retime.level_factor syn.retime.delay_model syn.retime.rounds syn.retime.merge_enables syn.retime.min_area "
      "syn.retime.dont_touch syn.retime.verify syn.retime.verify_clock syn.retime.verify_resets "
      "syn.retime.verify_skip syn.retime.verify_lowering", ("syn.retime.enable", True))
+_req("syn.retime.min_area_window syn.retime.min_area_rounds", ("syn.retime.enable", True),
+     ("syn.retime.min_area", True))
+
+_req("syn.retime.typed_factor syn.retime.and_delay_ps syn.retime.xor_delay_ps "
+     "syn.retime.mux_delay_ps syn.retime.fanout_delay_ps syn.retime.fanout_limit",
+     ("syn.retime.enable", True), ("syn.retime.delay_model", "typed"))
 
 _REGISTRY: Optional[Dict[str, Option]] = None
 

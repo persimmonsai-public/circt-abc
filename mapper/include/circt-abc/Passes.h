@@ -201,6 +201,11 @@ createRemoveIdentityBuffersPass();
 std::unique_ptr<mlir::OperationPass<mlir::ModuleOp>>
 createFuseHalfAddersPass();
 
+/// Full (and half) adders found by function in single-bit logic become the
+/// library's two-output adder cells. See ExtractAdderCellsPass.cpp.
+std::unique_ptr<mlir::OperationPass<mlir::ModuleOp>>
+createExtractAdderCellsPass();
+
 /// Lower a wide `comb.add` into a ripple chain of the library's own
 /// two-output adder cells (a half adder for bit 0, full adders for the
 /// rest). ABC's mapper cannot emit either, so only part of a critical

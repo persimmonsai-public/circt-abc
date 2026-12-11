@@ -1,0 +1,25 @@
+# Control-logic recipe: the multi-Vt pack recipe (examples/mvt-mini/abc/mvt.abc: &deepsyn restructuring, load-aware
+# &nf against the ABC delay target) with two rounds of delay-oriented SOP balancing before its final mapping.
+#
+# Why. Single-cycle control logic has a few deep cones that set the clock. Examples: an in-order core's
+# decode -> register-file read -> ALU -> write-back/LSU in one cycle, or a ready/valid handshake across a subsystem.
+# &deepsyn and the area steps after it (&if -K 6, resub) restructure for area. The final &nf maps the structure it
+# is given, and the deep cones keep the depth the area passes left them. `&st; &sopb` rebalances the AIG for depth
+# just before the mapping, at little area cost.
+#
+# Notes:
+#   - Per-output required times (&nf -t) alone did not help, and with &sopb they cost a few percent of area.
+#   - &sopb twice with only one &nf pass, or &sopb without the &dch -f choices, can make the bridge's re-import
+#     fail ("Result number is out of range for operation"); keep both &nf passes and &dch -f.
+#   - &deepsyn is bounded by -J steps without improvement and has no wall-clock -T, so the result is reproducible;
+#     the -J, -I and -S values are an example, not a tuned setting.
+# {period} is the flow's ABC delay target.
+# Use with: --abc-script-file recipes/control_sopb.abc  (or flow.abc_script_file)
+strash; scorr; dc2
+&get -n; &deepsyn -J 20 -I 4 -S 200; &put
+strash; &get -n; &dch -f; &if -C 32 -K 6; &put
+strash; &get -n; &resub -N 2; &put
+resub -K 16 -N 3
+strash; &get -n; &st; &sopb; &st; &sopb; &put
+strash; &get -n; &dch -f; &nf -l -C 32 -D {period}; &put
+strash; &get -n; &nf -l -D {period}; &put

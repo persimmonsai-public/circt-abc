@@ -2,7 +2,9 @@
 command line and syn.retime.verify's checks. The pass itself is tested by
 mapper/test/retime-registers (lit); the end-to-end proofs by
 scripts/verify/seq_equiv.py on the ip-lib corpus (doc/retiming.md)."""
+import os
 import shutil
+import sys
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -82,6 +84,132 @@ def test_pass_arguments(tmp_path):
     assert "=mode=none " in arg and "witness=true" in arg and "emit-init=true" in arg
     cfg.settings["syn.retime.enable"] = False
     assert retime.pass_args(cfg) == []
+
+
+def test_input_arrivals(tmp_path):
+    (arg,) = retime.pass_args(_cfg(tmp_path))
+    assert "input-arrival" not in arg          # default: ports arrive at the clock edge
+    cfg = _cfg(tmp_path, **{"syn.retime.input_arrival_ps": 1200.0,
+                            "syn.retime.input_arrivals": "^op_.*$=1480, vld_i=900"})
+    words = retime.pass_args(cfg)[0].split("=", 1)[1].split(" ")
+    assert "input-arrival-ps=1200.0" in words
+    assert "input-arrivals=^op_.*$=1480,vld_i=900" in words
+
+
+TYPED_LIB = LIB[:LIB.rindex("}")] + """
+  cell (TXOR2) { area : 2;
+    pin (A) { direction : input; capacitance : 1; }
+    pin (B) { direction : input; capacitance : 1; }
+    pin (Y) { direction : output; function : "(A^B)";
+      timing () { related_pin : "A";
+        cell_rise (t2) { values ("20, 29", "21, 30"); }
+        cell_fall (t2) { values ("20, 29", "21, 30"); } } } }
+  cell (TXNOR2) { area : 2;
+    pin (A) { direction : input; capacitance : 1; }
+    pin (B) { direction : input; capacitance : 1; }
+    pin (Y) { direction : output; function : "!(A B'+A' B)";
+      timing () { related_pin : "A";
+        cell_rise (t2) { values ("18, 27", "19, 28"); }
+        cell_fall (t2) { values ("18, 27", "19, 28"); } } } }
+  cell (TMUX2) { area : 2;
+    pin (I0) { direction : input; capacitance : 1; }
+    pin (I1) { direction : input; capacitance : 1; }
+    pin (S) { direction : input; capacitance : 1; }
+    pin (Z) { direction : output; function : "(S*I1)+(!S*I0)";
+      timing () { related_pin : "S";
+        cell_rise (t2) { values ("16, 25", "17, 26"); }
+        cell_fall (t2) { values ("16, 25", "17, 26"); } } } }
+  cell (TAO21) { area : 2;
+    pin (A) { direction : input; capacitance : 1; }
+    pin (B) { direction : input; capacitance : 1; }
+    pin (C) { direction : input; capacitance : 1; }
+    pin (Y) { direction : output; function : "(A&B)|C";
+      timing () { related_pin : "A";
+        cell_rise (t2) { values ("1, 2", "1, 2"); }
+        cell_fall (t2) { values ("1, 2", "1, 2"); } } } }
+  cell (TAND2W) { area : 1;
+    pin (A) { direction : input; capacitance : 0.5; }
+    pin (B) { direction : input; capacitance : 0.5; }
+    pin (Y) { direction : output; function : "A B";
+      timing () { related_pin : "A";
+        cell_rise (t2) { values ("7, 25", "8, 26"); }
+        cell_fall (t2) { values ("7, 25", "8, 26"); } } } }
+}
+"""
+
+
+@pytest.mark.parametrize("fn, pins, kind", [
+    ("(A&B)", "AB", "and2"), ("!(A|B)", "AB", "and2"), ("A' + B", "AB", "and2"),
+    ("(A^B)", "AB", "xor2"), ("!(A B'+A' B)", "AB", "xor2"), ("A", "AB", None),
+    ("(S*I1)+(!S*I0)", ["I0", "I1", "S"], "mux2"), ("!((S&B)|(!S&A))", "ABS", "mux2"),
+    ("(A&B)|C", "ABC", None)])
+def test_liberty_functions_are_classified(fn, pins, kind):
+    tt = retime._truth(fn, list(pins))
+    assert tt is not None and retime._kind(tt, len(pins)) == kind
+
+
+def test_typed_delays_from_the_library(tmp_path):
+    lib = tmp_path / "t.lib"
+    lib.write_text(TYPED_LIB)
+    t = retime.typed_delays([lib])
+    # at one load (cap 1) and the smallest transition: the fastest of each
+    # kind; an AO21 is none of them however fast
+    assert (t["and2"]["cell"], t["and2"]["delay_ps"]) == ("TAND2", 5.0)
+    assert (t["xor2"]["cell"], t["xor2"]["delay_ps"]) == ("TXNOR2", 18.0)
+    assert (t["mux2"]["cell"], t["mux2"]["delay_ps"]) == ("TMUX2", 16.0)
+    # the load slope of the weakest AND-type cell (cap 0.5): from 0.5 to 2,
+    # (25 - 7) / 9 per unit of load = 1 per load of 0.5
+    assert t["fanout"]["cell"] == "TAND2W"
+    assert t["fanout"]["per_load_ps"] == pytest.approx(1.0)
+
+
+def test_typed_model_and_rounds_reach_the_pass(tmp_path):
+    lib = tmp_path / "t.lib"
+    lib.write_text(TYPED_LIB)
+    (arg,) = retime.pass_args(_cfg(tmp_path))
+    words = arg.split("=", 1)[1].split(" ")
+    assert not any(w.startswith(("delay-model", "rounds", "fanout")) for w in words)
+    cfg = _cfg(tmp_path, **{"syn.retime.delay_model": "typed", "syn.retime.rounds": 3,
+                            "syn.retime.mux_delay_ps": 4.5, "syn.retime.fanout_limit": 8})
+    cfg.design.synth_lib_tt = [str(lib)]
+    words = retime.pass_args(cfg)[0].split("=", 1)[1].split(" ")
+    f = retime.TYPED_FACTOR
+    for x in ("delay-model=typed", f"and-delay-ps={round(5.0 * f, 3)}",
+              f"xor-delay-ps={round(18.0 * f, 3)}", "mux-delay-ps=4.5",
+              f"fanout-delay-ps={round(1.0 * f, 3)}", "fanout-limit=8", "rounds=3"):
+        assert x in words, x
+
+
+def test_delay_factors_scale_the_library_figures(tmp_path):
+    lib = tmp_path / "t.lib"
+    lib.write_text(TYPED_LIB)
+    cfg = _cfg(tmp_path, **{"syn.retime.node_delay_ps": None, "syn.retime.level_factor": 2.0,
+                            "syn.retime.delay_model": "typed", "syn.retime.typed_factor": 3.0})
+    cfg.design.synth_lib_tt = [str(lib)]
+    m = retime.model(cfg)
+    # NAND2 at fanout 3: 12 ps (test_gate_delay_prefers_a_nand_written_in_de_morgan_form)
+    assert m["node_delay_ps"] == pytest.approx(24.0)
+    assert m["and_delay_ps"] == pytest.approx(15.0) and m["xor_delay_ps"] == pytest.approx(54.0)
+    assert m["fanout_delay_ps"] == pytest.approx(3.0)
+def test_merge_enables(tmp_path):
+    (arg,) = retime.pass_args(_cfg(tmp_path))
+    assert "merge-enables" not in arg          # default: one class at a time
+    cfg = _cfg(tmp_path, **{"syn.retime.merge_enables": True})
+    words = retime.pass_args(cfg)[0].split("=", 1)[1].split(" ")
+    assert "merge-enables=true" in words
+    # the verify runs (GOLD mode=none and GATE) carry it too: the class order,
+    # and with it the witness names, must be the same on both sides
+    (arg,) = retime.pass_args(cfg, mode="none", witness=True)
+    assert "merge-enables=true" in arg.split("=", 1)[1].split(" ")
+def test_min_area(tmp_path):
+    (arg,) = retime.pass_args(_cfg(tmp_path))
+    assert "min-area" not in arg                # default: minimum period only
+    cfg = _cfg(tmp_path, **{"syn.retime.min_area": True, "syn.retime.min_area_window": 3})
+    words = retime.pass_args(cfg)[0].split("=", 1)[1].split(" ")
+    assert "min-area=true" in words and "min-area-window=3" in words
+    assert not any(w.startswith("min-area-rounds") for w in words)   # the pass default
+    cfg = _cfg(tmp_path, **{"syn.retime.min_area": True, "syn.retime.min_area_rounds": 1000})
+    assert "min-area-rounds=1000" in retime.pass_args(cfg)[0].split("=", 1)[1].split(" ")
 
 
 def _verify(tmp_path, monkeypatch, verdicts, **opts):
@@ -200,7 +328,8 @@ def test_the_pass_runs_right_before_register_mapper_only_when_enabled(tmp_path):
 
 
 @pytest.mark.skipif(not OPT.exists(), reason="circt-abc-opt not built")
-@pytest.mark.parametrize("name", ["pipeline", "classes", "enable", "self_enable", "aggregates"])
+@pytest.mark.parametrize("name", ["pipeline", "classes", "enable", "self_enable", "aggregates",
+                                  "rounds_enable"])
 def test_the_pass_is_deterministic(name):
     """Two runs give the same IR (map_cache keys on it; register order and
     _rt<n> names once followed DenseMap pointer order)."""
@@ -208,3 +337,39 @@ def test_the_pass_is_deterministic(name):
     outs = {subprocess.run([str(OPT), str(src), "--retime-registers=witness=true emit-init=true"],
                            capture_output=True, text=True, check=True).stdout for _ in range(3)}
     assert len(outs) == 1
+
+
+# the Yosys seq_equiv.py runs (its own default, or the YOSYS it is given)
+YOSYS = Path(os.environ.get("YOSYS", str(ROOT / "third_party/yosys/build/yosys")))
+
+
+@pytest.mark.skipif(not OPT.exists() or not YOSYS.exists() or shutil.which("circt-opt") is None,
+                    reason="circt-abc-opt, Yosys or circt-opt not available")
+@pytest.mark.parametrize("opts", ["rounds=4",
+                                  "rounds=4 delay-model=typed and-delay-ps=4 fanout-delay-ps=2",
+                                  # every retime lever at once: rounds, typed model, enable merge, min-area
+                                  "rounds=4 delay-model=typed and-delay-ps=4 fanout-delay-ps=2 "
+                                  "fanout-limit=8 merge-enables=true min-area=true mode=min-period"])
+def test_rounds_are_proved(tmp_path, opts):
+    """Several rounds over two classes (an enabled rank and a free one) and
+    the typed model: GATE (retimed) is proved against GOLD (nothing moved)
+    with seq_equiv.py, and its delay control fails."""
+    src = ROOT / "mapper/test/retime-registers/rounds_enable.mlir"
+    v = {}
+    for name, o in (("gold", "mode=none witness=true"),
+                    ("gate", opts + " emit-init=true witness=true")):
+        m = tmp_path / f"{name}.mlir"
+        subprocess.run([str(OPT), str(src), f"--retime-registers={o}", "-o", str(m)],
+                       check=True, capture_output=True)
+        v[name] = tmp_path / f"{name}.v"
+        with open(v[name], "w") as f:
+            subprocess.run(["circt-opt", str(m), "--lower-seq-to-sv", "--export-verilog",
+                            "-o", "/dev/null"], stdout=f, check=True)
+    def check(*extra):
+        p = subprocess.run([sys.executable, str(ROOT / "scripts/verify/seq_equiv.py"),
+                            str(v["gold"]), str(v["gate"]), "--top", "top", "--clock", "clk",
+                            "--out", str(tmp_path / ("x".join(extra) or "proof")), *extra],
+                           capture_output=True, text=True)
+        return p.stdout.strip().splitlines()[-1]
+    assert "PROVED" in check()
+    assert "FAIL" in check("--control", "delay")

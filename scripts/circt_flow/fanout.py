@@ -15,6 +15,12 @@ name so that pins of one hierarchy branch share a buffer, go in groups of
 at most `max_fanout`, each group driven by a buffer, until the driver has
 at most `max_fanout` loads. The driver keeps its net, so ports and
 `assign`s that read it are untouched; only cell input pins move.
+
+Loads read through an `assign` alias count as loads of the net the alias
+copies: `assign w = n;` and the bits of a concatenation `assign bus =
+{a, n, b};` (constants and replications included) map back to their
+source, transitively, so a gate whose output reaches its loads only through
+a bus `assign` (as sv2v writes many) is buffered like any other driver.
 """
 from __future__ import annotations
 
@@ -99,6 +105,102 @@ _STMT = re.compile(r"^[ \t]*([A-Za-z_]\w*)[ \t]+(\\\S+|[A-Za-z_]\w*)\s*\("
                    r"(.*?)\)\s*;", re.M | re.S)
 _CONN = re.compile(r"\.(\w+)\s*\(\s*((?:\\\S+\s)?[^()]*?)\s*\)")
 _CONST = re.compile(r"^\d*'[bhdoBHDO][0-9a-fA-FxXzZ_]+$|^\d+$")
+_DECL = re.compile(r"^[ \t]*(?:wire|input|output|inout|reg)\s+(?:signed\s+)?\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*"
+                   r"([^;]+);", re.M)
+_ASSIGN = re.compile(r"^[ \t]*assign\s+(.+?)\s*=\s*(.+?)\s*;", re.M | re.S)
+_REF = re.compile(r"^(\\\S+|[A-Za-z_][\w$]*)\s*(?:\[\s*(\d+)\s*(?::\s*(\d+)\s*)?\])?$")
+
+
+def _canon(net: str) -> str:
+    """One spelling per net bit: no whitespace around an index; an escaped name keeps the one blank that ends it."""
+    net = net.strip()
+    if net.startswith("\\"):
+        head, _, rest = net.partition(" ")
+        return head + " " + rest.replace(" ", "")
+    return re.sub(r"\s+", "", net)
+
+
+def _split_top(s: str) -> List[str]:
+    out, depth, cur = [], 0, ""
+    for ch in s:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur.strip()); cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def _bits(expr: str, widths: Dict[str, Tuple[int, int]]) -> Optional[List[Optional[str]]]:
+    """The bits of `expr` MSB first (None for a constant bit), or None when it is not a plain net, bit, part select,
+    constant, replication or concatenation of those."""
+    e = expr.strip()
+    rep_e = re.match(r"^(\d+)\s*(\{.*\})$", e, re.S)       # a replication element: N{...}
+    if rep_e:
+        b = _bits(rep_e.group(2), widths)
+        return None if b is None else b * int(rep_e.group(1))
+    if e.startswith("{") and e.endswith("}"):
+        inner = e[1:-1].strip()
+        rep_m = re.match(r"^(\d+)\s*\{(.*)\}$", inner, re.S)
+        if rep_m:
+            b = _bits("{" + rep_m.group(2) + "}", widths)
+            return None if b is None else b * int(rep_m.group(1))
+        out: List[Optional[str]] = []
+        for part in _split_top(inner):
+            b = _bits(part, widths)
+            if b is None:
+                return None
+            out += b
+        return out
+    c = re.match(r"^(\d+)'[bhdoBHDO]", e)
+    if c:
+        return [None] * int(c.group(1))
+    if _CONST.match(e):
+        return [None]
+    m = _REF.match(e)
+    if not m:
+        return None
+    name, hi, lo = m.group(1), m.group(2), m.group(3)
+    if hi is None:
+        if name in widths:
+            msb, lsb = widths[name]
+            step = -1 if msb >= lsb else 1
+            return [_canon(f"{name} [{i}]") for i in range(msb, lsb + step, step)]
+        return [_canon(name + " ")]
+    if lo is None:
+        return [_canon(f"{name} [{hi}]")]
+    h, l_ = int(hi), int(lo)
+    step = -1 if h >= l_ else 1
+    return [_canon(f"{name} [{i}]") for i in range(h, l_ + step, step)]
+
+
+def assign_aliases(text: str) -> Dict[str, str]:
+    """{alias bit: the net bit it copies} of the module's `assign`s (resolved transitively; a cycle is left alone)."""
+    widths: Dict[str, Tuple[int, int]] = {}
+    for m in _DECL.finditer(text):
+        for name in m.group(3).split(","):
+            widths[name.strip()] = (int(m.group(1)), int(m.group(2)))
+    alias: Dict[str, str] = {}
+    for m in _ASSIGN.finditer(text):
+        lhs, rhs = _bits(m.group(1), widths), _bits(m.group(2), widths)
+        if lhs is None or rhs is None:
+            continue
+        for dst, src in zip(reversed(lhs), reversed(rhs)):   # aligned at the LSB
+            if dst is not None and src is not None and dst != src:
+                alias[dst] = src
+    out = {}
+    for a in alias:
+        seen, cur = {a}, alias[a]
+        while cur in alias and cur not in seen:
+            seen.add(cur)
+            cur = alias[cur]
+        out[a] = cur
+    return out
 
 
 @dataclass
@@ -141,7 +243,8 @@ def buffer_fanout(text: str, cells: Dict[str, "object"], buffer: str,
     submodule's inputs, driven by a cell in its parent."""
     if max_fanout < 2:
         raise ValueError("max_fanout must be at least 2")
-    # Pass 1: drivers and loads of every net.
+    # Pass 1: drivers and loads of every net; a load on an `assign` alias counts on the net it copies.
+    alias = assign_aliases(text)
     drivers: Dict[str, int] = {}
     driver_inst: Dict[str, str] = {}
     clock_nets = set()   # nets reaching a clock pin: CTS builds those trees
@@ -157,6 +260,7 @@ def buffer_fanout(text: str, cells: Dict[str, "object"], buffer: str,
             pin, net = c.group(1), c.group(2).strip()
             if not net or _CONST.match(net) or net.startswith("{"):
                 continue
+            net = _canon(net)
             d = cell.pins.get(pin)
             if d is None and bundle_pins:
                 d = getattr(cell, "bundle_pins", {}).get(pin)
@@ -164,9 +268,10 @@ def buffer_fanout(text: str, cells: Dict[str, "object"], buffer: str,
                 drivers[net] = drivers.get(net, 0) + 1
                 driver_inst[net] = m.group(2).lstrip("\\")
             elif d == "input":
-                loads.setdefault(net, []).append((m.group(2), pin, idx))
+                src = alias.get(net, net)
+                loads.setdefault(src, []).append((m.group(2), pin, idx))
                 if pin in getattr(cell, "clock_pins", ()):
-                    clock_nets.add(net)
+                    clock_nets.add(src)
     ports = set(driven_ports)
     for net in loads:
         if net.split("[")[0].strip() in ports and net not in drivers:
@@ -267,8 +372,6 @@ def run(cfg, spec: FanoutSpec) -> dict:
     prof = profile_mod.load(d.profile)
     libs = prof.libs_at(rail=d.rail)
     text = nl.read_text()
-    if text.count("endmodule") != 1:
-        raise ValueError(f"fanout: {nl} is not flat (one module)")
     cells = intent.liberty_cells(libs, only=used_cells(text) | {spec.cell})
     if spec.cell not in cells:
         raise ValueError(f"fanout: buffer cell {spec.cell} is in none of "
@@ -277,10 +380,26 @@ def run(cfg, spec: FanoutSpec) -> dict:
     if pins.get(spec.input) != "input" or pins.get(spec.output) != "output":
         raise ValueError(f"fanout: {spec.cell} has no input {spec.input} "
                          f"and output {spec.output}")
-    limits = net_limits_from_mlir(cfg.out_dir.glob("*_mapped.mlir"))
-    out, st = buffer_fanout(text, cells, spec.cell, spec.input, spec.output,
-                            spec.max_fanout, net_limits=limits,
-                            bundle_pins=spec.bundle_pins)
+    if text.count("endmodule") != 1:
+        # A hierarchical netlist (a block's top with its outlined residual
+        # module): each module is buffered on its own, a module's input
+        # ports counting as driven (by the parent), as in a power flow.
+        from . import vnetlist as vn
+        mods = list(vn.module_spans(text))
+        out, per = buffer_modules(text, d.top_module, {m: "" for m in mods},
+                                  {"": cells}, spec)
+        st = Buffering(nets=sum(p["nets"] for p in per.values()),
+                       buffers=sum(p["buffers"] for p in per.values()),
+                       worst_fanout=max((p["worst_fanout"] for p in per.values()),
+                                        default=0),
+                       top=[(x["net"], x["fanout"]) for p in per.values()
+                            for x in p["largest"]][:10])
+        limits = {}
+    else:
+        limits = net_limits_from_mlir(cfg.out_dir.glob("*_mapped.mlir"))
+        out, st = buffer_fanout(text, cells, spec.cell, spec.input, spec.output,
+                                spec.max_fanout, net_limits=limits,
+                                bundle_pins=spec.bundle_pins)
     keep = cfg.synth_dir / f"{d.top_module}_prebuf_openroad.v"
     keep.write_text(text)
     nl.write_text(out)

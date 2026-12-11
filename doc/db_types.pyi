@@ -123,6 +123,8 @@ class db_syn_cleanup:
     """zero output-port bits no instance reads (design-level); with it precise-bitcast"""
     dedup_registers: bool
     """merge register replicas (costs timing)"""
+    flatten_hierarchy: bool
+    """inline every private module before stage 1, so constants and dead logic across module boundaries reach the register passes (one module: no per-module reuse)"""
     localize_rmw: bool
     """per-entry lowering of dynamic-index read-modify-writes (stage 1)"""
     narrow_ext_mul: bool
@@ -153,6 +155,8 @@ class db_syn_cleanup:
     """module inputs every instance ties to the same literal become that literal (design-level)"""
     specialize_mux_arms: bool
     """rewrite mux arms under the value their select must have (before merging)"""
+    sweep_dead_cells: bool
+    """after mapping, remove library cells whose outputs reach no live endpoint (registers ABC left unread, their clock gates and next-state logic)"""
 
 class db_syn_clock_gating:
     """namespace syn.clock_gating"""
@@ -245,6 +249,10 @@ class db_syn_multibit:
 
 class db_syn_multipliers:
     """namespace syn.multipliers"""
+    booth: str
+    """partial products: radix4 = the pass's own radix-4 Booth (operand with fewer significant bits encoded, sign-extension elimination, canonical signed digits for a constant); unset = CIRCT's"""
+    booth_min_width: int
+    """with booth radix4: encoded operands narrower than this keep an AND array (pass default 8)"""
     cell_stages: int
     """hard adder cells only in the first N reduction stages"""
     cells: bool
@@ -288,26 +296,62 @@ class db_syn_post_map_sweep:
 
 class db_syn_retime:
     """namespace syn.retime"""
+    adder_arch: str
+    """prefix architecture of the carry-propagate adds the retimer's bit-blaster builds (unset: comb-to-synth's width heuristic, Kogge-Stone above 32 bits); syn.adders.arch does not reach them because retiming bit-blasts first"""
+    adder_cells: bool
+    """after retiming, full adders in the bit-level logic (a sum and a carry over the same three bits) become the library's full adder cells, which ABC cannot emit (extract-adder-cells)"""
+    and_delay_ps: float
+    """delay_model typed: a two-input AND node at one load (default: the library's)"""
+    compressor_cells: bool
+    """multipliers become Booth partial products and a Dadda tree of the library's full/half adder cells before retiming (map-compressor-cells with the syn.multipliers.* settings), and the retimer moves registers across each cell as a whole, so the tree stays cells"""
     datapath: bool
     """lower arithmetic as compressor trees before bit-blasting"""
+    delay_model: str
+    """levels: unit and-inverter levels of syn.retime.node_delay_ps (XOR/MUX = 2); typed: per-node delays in ps by node type (AND, XOR, MUX) plus a fanout term per extra load, from the library's fastest AND/XOR/MUX cells x retime.TYPED_FACTOR unless set below"""
     dont_touch: str
     """regex: registers whose (inlined) name matches never move"""
     enable: bool
     """move registers through bit-blasted logic to balance logic depth (Leiserson-Saxe), before register-mapper; changes the netlist's registers"""
     enables: bool
     """recognise hold-mux enables (and folded sync resets) as register classes; off, an enabled register's self-loop keeps it in place"""
+    fanout_delay_ps: float
+    """delay_model typed: extra delay per load beyond the first on the net a node or register drives (default: the library AND cell's slope)"""
+    fanout_limit: int
+    """delay_model typed: loads per driver before a buffer tree is assumed (the fanout term then grows with the tree depth); 0: linear in the load count (an unbuffered netlist)"""
+    half_adder_cells: bool
+    """with syn.retime.adder_cells: also xor2/and2 pairs as half adder cells"""
+    input_arrival_ps: float
+    """arrival of every input port of a retimed module, ps after the clock edge (the logic outside that drives it): paths from a port start there, so the first registers sit nearer the inputs"""
+    input_arrivals: str
+    """per-port arrivals, comma separated regex=ps (searched in the port name, first match wins; ports matching none get syn.retime.input_arrival_ps); a regex holds no spaces, commas or braces"""
+    level_factor: float
+    """mapped delay of one and-inverter level over the library NAND2 at fanout 3, for the default syn.retime.node_delay_ps (default retime.LEVEL_FACTOR; a tech pack calibrates it)"""
     max_reg_growth: float
     """largest register count of a class after retiming as a multiple of before (0: no limit); a longer period is used to stay under it"""
+    merge_enables: bool
+    """retime a clock's free-running registers together with its enabled and clock-gated registers (no reset): an enabled register moved into the logic keeps its enable or gated clock (the class of its register position), so an enable-gated input stage and the free-running pipeline after it share the logic as one set of ranks; classes whose positions are ambiguous (FIFO words, registers on a loop) stay separate"""
+    min_area: bool
+    """after reaching the period, move the registers to where the fewest are needed at that period (minimum-area retiming with fanout sharing): cuts land at narrow points instead of inside wide logic such as multiplier compressor trees"""
+    min_area_rounds: int
+    """syn.retime.min_area: rounds of lazily added period constraints before giving up (the minimum-period retiming is kept then); with delay_model typed a large class can need more than the default"""
+    min_area_window: int
+    """syn.retime.min_area: how many cycles a node's lag may move from the minimum-period retiming (larger: more freedom, a larger cut problem)"""
     mode: str
     """target: the clock period (falling back to the shortest when it cannot be met); min_period: the shortest period whatever the clock"""
     modules: str
     """modules to retime, comma separated (default: the modules nothing instantiates); each is flattened and bit-blasted first"""
+    mux_delay_ps: float
+    """delay_model typed: a 2:1 MUX node at one load (default: the library's)"""
     node_delay_ps: float
     """delay of one and-inverter level (default: the library's NAND2 at fanout 3 x retime.LEVEL_FACTOR)"""
     resets: str
     """none: leave registers with an async reset in place; async: retime them too (reset values of backward moves are justified, else forward moves only)"""
+    rounds: int
+    """passes over the register classes: each class is retimed with the others fixed, so a later round re-balances a class against where the others moved (several pipeline ranks in different classes, e.g. a clock-gated input register and free-running stages)"""
     target_ps: float
     """period to retime for (default design.clock_period_ps)"""
+    typed_factor: float
+    """delay_model typed: mapped delay over the model's library-cell delays, for the default per-type and fanout delays (default retime.TYPED_FACTOR; a tech pack calibrates it)"""
     verify: bool
     """prove the retimed IR sequentially equivalent to the same IR inlined and bit-blasted but not retimed (scripts/verify/seq_equiv.py with witness ports; ABC bmc + k-induction, dprove, pdr) and fail the stage otherwise"""
     verify_clock: str
@@ -318,6 +362,8 @@ class db_syn_retime:
     """reset ports asserted in the first cycle of syn.retime.verify, NAME=ACTIVE, comma separated"""
     verify_skip: int
     """cycles syn.retime.verify does not compare (default 1 with a reset, else 0)"""
+    xor_delay_ps: float
+    """delay_model typed: a two-input XOR node at one load (default: the library's)"""
 
 class db_syn_shifters:
     """namespace syn.shifters"""
@@ -369,6 +415,33 @@ class db_syn_shifters:
     """window form, general: explicit window types 'phase:first-last;...' in blocks"""
     window_types_max: int
     """window form, general: most window types the search combines"""
+
+class db_syn_size:
+    """namespace syn.size"""
+    dont_use: str
+    """cell-name patterns the sizer must not choose, besides the profile's dont_use"""
+    effort: str
+    """repair_timing -effort (newer OpenROAD only; unset: its default)"""
+    enable: bool
+    """OpenROAD repair_design + repair_timing on the unplaced mapped netlist (negligible wire RC; constants held by tie cells while it runs); the unsized netlist is kept as <top>_presize_openroad.v"""
+    image: str
+    """docker image OpenROAD runs in (unset: the ORFS image; empty: syn.size.openroad runs directly)"""
+    lef: str
+    """LEF files or globs, comma separated, tech LEF first (the resizer only uses cells it has a LEF master for)"""
+    max_fanout: int
+    """set_max_fanout for repair_design (unset: the liberty limits only)"""
+    max_passes: int
+    """repair_timing -max_passes"""
+    openroad: str
+    """OpenROAD binary (inside the image; unset: the ORFS install's)"""
+    repair_design: bool
+    """run repair_design (slew, capacitance, fanout) before repair_timing"""
+    repair_tns: int
+    """repair_timing -repair_tns: percent of the failing endpoints worked on (-1: no repair_timing)"""
+    rounds: int
+    """repair_timing rounds: each further round works the endpoints still failing (one round stops at the worst endpoint it cannot improve)"""
+    sdc: str
+    """SDC the sizer works against (default: the tightest mode's, as vt_swap)"""
 
 class db_syn_sta:
     """namespace syn.sta"""
@@ -570,6 +643,7 @@ class db_syn:
     post_map_sweep: db_syn_post_map_sweep
     retime: db_syn_retime
     shifters: db_syn_shifters
+    size: db_syn_size
     sta: db_syn_sta
     vt_swap: db_syn_vt_swap
     wire_model: db_syn_wire_model
