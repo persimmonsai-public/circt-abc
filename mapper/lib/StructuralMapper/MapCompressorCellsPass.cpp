@@ -835,16 +835,16 @@ struct MapCompressorCellsPass
   // without this pass: the area saved costs timing unless the final adder
   // keeps a prefix structure.
   // Tree-shape and cell-use options (all off by default: the plain Dadda
-  // tree of ADDF/ADDH cells).
+  // tree of full/half adder cells).
   Option<bool> gateCompressors{
       *this, "gate-compressors",
       llvm::cl::desc("Emit every full/half adder of the trees as plain comb "
                      "logic (xor / majority) for ABC to map, instead of "
-                     "ADDF/ADDH cell instances"),
+                     "full/half adder cell instances"),
       llvm::cl::init(false)};
   Option<int> cellStages{
       *this, "cell-stages",
-      llvm::cl::desc("Hard ADDF/ADDH cells only in the first N reduction "
+      llvm::cl::desc("Hard full/half adder cells only in the first N reduction "
                      "stages (array tree: first N rows added), plain logic "
                      "after; -1 = every stage"),
       llvm::cl::init(-1)};
@@ -864,13 +864,13 @@ struct MapCompressorCellsPass
   Option<bool> mapFinalAdder{
       *this, "map-final-adder",
       llvm::cl::desc("Tag each tree's final two-row add so map-adder-chains "
-                     "leaves it to ABC (no ripple of ADDF cells)"),
+                     "leaves it to ABC (no ripple of full adder cells)"),
       llvm::cl::init(false)};
   Option<unsigned> mapFinalMinWidth{
       *this, "map-final-min-width",
       llvm::cl::desc("With map-final-adder: only tag final adds at least this "
                      "many bits wide (narrower ones "
-                     "stay ADDF ripple chains); 0 = every width"),
+                     "stay full adder ripple chains); 0 = every width"),
       llvm::cl::init(0)};
   Option<std::string> booth{
       *this, "booth",

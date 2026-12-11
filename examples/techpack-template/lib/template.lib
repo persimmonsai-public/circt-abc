@@ -480,7 +480,7 @@ library(template) {
       }
     }
   }
-  cell(TADDH) {
+  cell(THADD) {
     area : 0.09;
     pin(A) {
       direction : input;
@@ -533,7 +533,7 @@ library(template) {
       }
     }
   }
-  cell(TADDF) {
+  cell(TFADD) {
     area : 0.17;
     pin(A) {
       direction : input;
