@@ -21,6 +21,31 @@ copies: `assign w = n;` and the bits of a concatenation `assign bus =
 {a, n, b};` (constants and replications included) map back to their
 source, transitively, so a gate whose output reaches its loads only through
 a bus `assign` (as sv2v writes many) is buffered like any other driver.
+
+Port-driven nets (`port_driven`, on by default). In a hierarchical netlist
+(the power flow's stitched one, a block that keeps its outlined residual
+module) a net also counts as driven when a module input port or the output
+port of a submodule instance (a module defined in the netlist; directions
+from its port declarations) drives it, and an input pin of a submodule
+instance counts as one load, like a cell pin: the tree then drives the
+submodule port, and the port's loads inside are buffered inside that
+module (whose input ports count as driven), once for all its instances.
+Without it a net that a submodule output drives (a reset that the outlined
+ABC residual module computes and the parent fans out to every flop) has no
+driver and was never buffered, and a net whose loads are mostly submodule
+ports was under-counted. It only adds buffering on nets over the limit: a
+net driven by one submodule port and read by one other (a plain
+connection through the parent) has one load and is left alone, its loads
+being buffered on the far side. A submodule input port that reaches a
+clock pin inside (transitively) is a clock load, so a net that only feeds
+such ports is left to CTS like any clock net. A submodule on another rail
+is foreign: its pins are not moved (they stay on the root net) and a net
+it drives is left alone, so no tree ever crosses a rail. A submodule
+output that carries a constant (an outlined residual module's `assign
+out3 = 4'h0;`, also through `assign` copies and nested submodules) drives
+nothing: its net is a constant net, left alone (P&R ties it off). `port_driven:
+false` restores the earlier behaviour (cell drivers and cell loads only;
+the top's own inputs left alone).
 """
 from __future__ import annotations
 
@@ -32,7 +57,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 # The pack's flow.fanout_buffer (and a flow config's fanout_buffer:, which
 # overrides it key by key): the buffer cell, its pins and the fanout limit.
-SPEC_KEYS = {"enabled", "cell", "input", "output", "max_fanout", "bundle_pins"}
+SPEC_KEYS = {"enabled", "cell", "input", "output", "max_fanout", "bundle_pins",
+             "port_driven"}
 
 
 @dataclass(frozen=True)
@@ -46,6 +72,10 @@ class FanoutSpec:
     # them apart from `pins`, which names the group. On by default; with `bundle_pins: false` only the cells' own
     # pins count, so a net driven by a multibit register is not recognised as driven and is not buffered.
     bundle_pins: bool = True
+    # Nets driven by a module input port or a submodule's output port, and submodule input pins as loads (see the
+    # module docstring). On by default: it only adds buffering on nets over the limit; `port_driven: false` restores
+    # the cell-only view.
+    port_driven: bool = True
 
 
 def parse_spec(pack: Optional[dict], design, where: str
@@ -85,11 +115,15 @@ def parse_spec(pack: Optional[dict], design, where: str
     if not isinstance(bp, bool):
         raise KeyError(f"{where}: fanout_buffer.bundle_pins must be true or "
                        "false")
+    pd = merged.get("port_driven", True)
+    if not isinstance(pd, bool):
+        raise KeyError(f"{where}: fanout_buffer.port_driven must be true or "
+                       "false")
     return FanoutSpec(cell=str(merged["cell"]),
                       input=str(merged.get("input", "A")),
                       output=str(merged.get("output", "Y")),
                       max_fanout=mf,
-                      bundle_pins=bp)
+                      bundle_pins=bp, port_driven=pd)
 
 
 def rail_specs(prof, design, where: str) -> Dict[str, Optional[FanoutSpec]]:
@@ -117,7 +151,9 @@ def _canon(net: str) -> str:
     if net.startswith("\\"):
         head, _, rest = net.partition(" ")
         return head + " " + rest.replace(" ", "")
-    return re.sub(r"\s+", "", net)
+    # every whitespace character dropped: str.split() and the regex \s agree
+    # on what is whitespace (Py_UNICODE_ISSPACE); millions of calls
+    return "".join(net.split())
 
 
 def _split_top(s: str) -> List[str]:
@@ -209,6 +245,48 @@ class Buffering:
     buffers: int = 0       # buffers inserted
     worst_fanout: int = 0  # largest fanout before
     top: List[Tuple[str, int]] = field(default_factory=list)
+    clock_nets: set = field(default_factory=set)   # nets reaching a clock pin (here or inside a submodule)
+
+
+@dataclass(frozen=True)
+class SubModule:
+    """A module instantiated in the one being buffered (port_driven).
+    `module` is its vnetlist.Module (port directions and widths);
+    `clock_bits` the port bits (in _key form) that reach a clock pin inside
+    it; `same_rail` False for a module on another rail, whose pins never
+    join a tree (a net it drives is left alone); `const_bits` its output
+    port bits that carry a constant (an `assign out = 4'h0;` of an outlined
+    residual module): they drive nothing, so their nets stay untouched, as
+    a constant net in the module itself would."""
+    module: object
+    clock_bits: frozenset = frozenset()
+    same_rail: bool = True
+    const_bits: frozenset = frozenset()
+
+
+def _key(b) -> str:
+    """A vnetlist bit in the _canon spelling (an escaped name keeps its blank)."""
+    n, i = b
+    if n.startswith("\\"):
+        return f"{n} " if i is None else f"{n} [{i}]"
+    return n if i is None else f"{n}[{i}]"
+
+
+def _expr(bits, mod) -> str:
+    """`bits` (MSB first) as a connection expression."""
+    from . import vnetlist as vn
+    if not any(n.startswith("\\") for n, _ in bits):
+        return vn.expr_of(bits, mod)
+    parts = ["1'b" + n[1] if n in vn.CONSTS else _key((n, i)) for n, i in bits]
+    return parts[0] if len(parts) == 1 else "{" + ", ".join(parts) + "}"
+
+
+_INPUT = re.compile(r"^[ \t]*input\s+(?:wire\s+)?(?:\[[^\]]*\]\s*)?([^;]+);", re.M)
+
+
+def input_ports(text: str) -> List[str]:
+    """The input port names declared in `text` (non-ANSI, as sv2v writes them)."""
+    return [n.strip() for m in _INPUT.finditer(text) for n in m.group(1).split(",") if n.strip()]
 
 
 def net_limits_from_mlir(paths) -> Dict[str, int]:
@@ -234,15 +312,25 @@ def buffer_fanout(text: str, cells: Dict[str, "object"], buffer: str,
                   buf_in: str, buf_out: str, max_fanout: int = 16,
                   prefix: str = "fob_", driven_ports: Sequence[str] = (),
                   net_limits: Optional[Dict[str, int]] = None,
-                  bundle_pins: bool = True
+                  bundle_pins: bool = True,
+                  submodules: Optional[Dict[str, SubModule]] = None,
+                  parent=None
                   ) -> Tuple[str, Buffering]:
     """Return (`text` with fanout trees, stats). `cells` maps cell name to an
     object with `.pins` {pin: direction} (intent.LibCell) and, with
     `bundle_pins`, `.bundle_pins` {member pin: direction}. Nets of
     `driven_ports` (input ports, bits included) count as driven once: a
-    submodule's inputs, driven by a cell in its parent."""
+    submodule's inputs, driven by a cell in its parent. With `submodules`
+    ({module name: SubModule}; `parent` the vnetlist.Module of `text`),
+    instances of those modules take part as cells do: an output port bit
+    drives its net, an input port bit is one load (port_driven)."""
     if max_fanout < 2:
         raise ValueError("max_fanout must be at least 2")
+    subs = submodules or {}
+    if subs and parent is None:
+        from . import vnetlist as vn
+        parent = next(iter(vn.parse(text).values()))
+    blocked = set()      # nets a foreign (other-rail) submodule or an inout port drives
     # Pass 1: drivers and loads of every net; a load on an `assign` alias counts on the net it copies.
     alias = assign_aliases(text)
     drivers: Dict[str, int] = {}
@@ -253,6 +341,11 @@ def buffer_fanout(text: str, cells: Dict[str, "object"], buffer: str,
     for m in _STMT.finditer(text):
         cell = cells.get(m.group(1))
         if cell is None:
+            sub = subs.get(m.group(1))
+            if sub is not None:
+                _scan_submodule(m, len(stmts), sub, parent, alias, drivers,
+                                driver_inst, loads, clock_nets, blocked)
+                stmts.append(m)
             continue
         idx = len(stmts)
         stmts.append(m)
@@ -296,7 +389,7 @@ def buffer_fanout(text: str, cells: Dict[str, "object"], buffer: str,
 
     big = sorted(((n, len(l)) for n, l in loads.items()
                   if len(l) > limit_of(n) and drivers.get(n) == 1
-                  and n not in clock_nets),
+                  and n not in clock_nets and n not in blocked),
                  key=lambda x: -x[1])
     for net, fo in big:
         max_fanout_net = limit_of(net)
@@ -331,15 +424,28 @@ def buffer_fanout(text: str, cells: Dict[str, "object"], buffer: str,
             if si is None:
                 new_insts[pin] = new_insts[pin].replace("@IN@", net)
     st.buffers = nb
+    st.clock_nets = clock_nets
     if not big:
         return text, st
     # Pass 2: rewrite the moved pins, add the wires and the buffers.
     out, pos = [], 0
     for si, pins in sorted(moves.items()):
         m = stmts[si]
-        body = _CONN.sub(lambda c: (f".{c.group(1)}({pins[c.group(1)]})"
-                                    if c.group(1) in pins else c.group(0)),
-                         m.group(3))
+        bitw: Dict[str, Dict[int, str]] = {}    # a submodule pin: {bit position: new net}
+        for k, w in pins.items():
+            if isinstance(k, tuple):
+                bitw.setdefault(k[0], {})[k[1]] = w
+
+        def conn(c, pins=pins, bitw=bitw):
+            p = c.group(1)
+            if p in bitw:
+                from . import vnetlist as vn
+                bits = vn.bits_of(c.group(2).strip(), parent)
+                for at, w in bitw[p].items():
+                    bits[at] = (w, None)
+                return f".{p}({_expr(bits, parent)})"
+            return f".{p}({pins[p]})" if p in pins else c.group(0)
+        body = _CONN.sub(conn, m.group(3))
         out.append(text[pos:m.start(3)])
         out.append(body)
         pos = m.end(3)
@@ -353,6 +459,47 @@ def buffer_fanout(text: str, cells: Dict[str, "object"], buffer: str,
     text = (text[:first] + decl + text[first:end]
             + "\n".join(new_insts) + "\n" + text[end:])
     return text, st
+
+
+def _scan_submodule(m, idx, sub: SubModule, parent, alias, drivers,
+                    driver_inst, loads, clock_nets, blocked) -> None:
+    """Pass 1 of buffer_fanout for one submodule instance (statement `m`,
+    number `idx`): its output port bits drive their nets, its input port
+    bits are loads (inst, (pin, bit position), idx); a bit of an input port
+    that reaches a clock pin inside marks its net as a clock net."""
+    from . import vnetlist as vn
+    inst = m.group(2)
+    for c in _CONN.finditer(m.group(3)):
+        pin, expr = c.group(1), c.group(2).strip()
+        d = sub.module.decls.get(pin)
+        if d is None or not expr or d.kind == "wire":
+            continue
+        try:
+            bits = vn.bits_of(expr, parent)
+        except vn.NetlistError:
+            continue           # not a plain expression: invisible, as before
+        pbits = [_key(b) for b in d.bits()]
+        n = len(bits)
+        for at, b in enumerate(bits):
+            if b[0] in vn.CONSTS:
+                continue
+            net = _key(b)
+            if d.kind != "input":          # output (inout: never buffered)
+                k = n - 1 - at
+                if (d.kind == "output" and k < len(pbits)
+                        and pbits[len(pbits) - 1 - k] in sub.const_bits):
+                    continue               # a constant: no driver
+                drivers[net] = drivers.get(net, 0) + 1
+                driver_inst[net] = inst.lstrip("\\")
+                if d.kind != "output" or not sub.same_rail:
+                    blocked.add(net)
+                continue
+            src = alias.get(net, net)
+            k = n - 1 - at                 # aligned at the LSB
+            if k < len(pbits) and pbits[len(pbits) - 1 - k] in sub.clock_bits:
+                clock_nets.add(src)
+            if sub.same_rail:
+                loads.setdefault(src, []).append((inst, (pin, at), idx))
 
 
 def used_cells(text: str) -> set:
@@ -397,9 +544,14 @@ def run(cfg, spec: FanoutSpec) -> dict:
         limits = {}
     else:
         limits = net_limits_from_mlir(cfg.out_dir.glob("*_mapped.mlir"))
+        # port_driven: the primary inputs drive their nets (a reset input
+        # fanning out to every flop), as a module's inputs do in a
+        # hierarchical netlist.
         out, st = buffer_fanout(text, cells, spec.cell, spec.input, spec.output,
                                 spec.max_fanout, net_limits=limits,
-                                bundle_pins=spec.bundle_pins)
+                                bundle_pins=spec.bundle_pins,
+                                driven_ports=(input_ports(text)
+                                              if spec.port_driven else ()))
     keep = cfg.synth_dir / f"{d.top_module}_prebuf_openroad.v"
     keep.write_text(text)
     nl.write_text(out)
@@ -416,44 +568,140 @@ def run(cfg, spec: FanoutSpec) -> dict:
     return res
 
 
+def _children_first(mods, names) -> List[str]:
+    """`names` and the modules they instantiate, each after every module it
+    instantiates."""
+    order, seen = [], set()
+    for root in names:
+        if root in seen or root not in mods:
+            continue
+        seen.add(root)
+        stack = [(root, iter(mods[root].instances))]
+        while stack:
+            m, it = stack[-1]
+            nxt = next((i.cell for i in it if i.cell in mods and i.cell not in seen), None)
+            if nxt is None:
+                order.append(m)
+                stack.pop()
+            else:
+                seen.add(nxt)
+                stack.append((nxt, iter(mods[nxt].instances)))
+    return order
+
+
+def _const_outputs(mod, mods, const_bits: Dict[str, frozenset]) -> frozenset:
+    """The output port bits (in _key form) of `mod` that carry a constant:
+    assigned one, directly or through `assign` copies, or connected to a
+    submodule output that carries one (`const_bits`, children first)."""
+    from . import vnetlist as vn
+    const = set()
+    for i in mod.instances:
+        cb = const_bits.get(i.cell)
+        if not cb:
+            continue
+        sub = mods[i.cell]
+        for pin, e in i.conns:
+            d = sub.decls.get(pin)
+            if d is None or d.kind != "output":
+                continue
+            try:
+                bits = vn.bits_of(e, mod)
+            except vn.NetlistError:
+                continue
+            for b, pb in zip(reversed(bits), reversed(d.bits())):   # aligned at the LSB
+                if b[0] not in vn.CONSTS and _key(pb) in cb:
+                    const.add(_key(b))
+    pairs = []
+    for lhs, rhs in mod.assigns:
+        try:
+            lb, rb = vn.bits_of(lhs, mod), vn.bits_of(rhs, mod)
+        except vn.NetlistError:
+            continue
+        pairs += [(_key(x), y) for x, y in zip(reversed(lb), reversed(rb)) if x[0] not in vn.CONSTS]
+    changed = True
+    while changed:
+        changed = False
+        for dst, src in pairs:
+            if dst not in const and (src[0] in vn.CONSTS or _key(src) in const):
+                const.add(dst)
+                changed = True
+    return frozenset(k for q in mod.ports if mod.decls[q].kind == "output"
+                     for k in map(_key, mod.decls[q].bits()) if k in const)
+
+
 def buffer_modules(text: str, top: str, rail_of: Dict[str, str],
-                   cells_of: Dict[str, dict], spec
+                   cells_of: Dict[str, dict], spec, mods=None
                    ) -> Tuple[str, dict]:
     """Buffer each module of `text` named in `rail_of` on its own, with the
     cells and the buffer of its rail (`cells_of[rail]`; `spec` is one
     FanoutSpec, or {rail: FanoutSpec or None}, None leaving the rail's
     modules alone); returns (text, {module: stats}) for the modules that
-    changed."""
+    changed.
+
+    Modules go children first, so that with port_driven a parent knows
+    which of a submodule's input ports reach a clock pin inside it; a
+    submodule counts as a driver and a load only when it is on the
+    module's own rail. `mods`: vn.parse(text), when the caller has it."""
     from . import vnetlist as vn
     spans = vn.module_spans(text)
-    mods = vn.parse(text)
+    if mods is None:
+        mods = vn.parse(text)
     per = {}
-    out = text
-    for m, (a, b) in sorted(spans.items(), key=lambda kv: -kv[1][0]):
-        if m not in rail_of:
+    new_text: Dict[str, str] = {}
+    clock_bits: Dict[str, frozenset] = {}
+    const_bits: Dict[str, frozenset] = {}
+    any_cells = next(iter(cells_of.values()), {})
+    for m in _children_first(mods, [top] + sorted(rail_of)):
+        if m not in spans:
             continue
-        sp = spec.get(rail_of[m]) if isinstance(spec, dict) else spec
+        a, b = spans[m]
+        rail = rail_of.get(m)
+        sp = (spec.get(rail) if isinstance(spec, dict) else spec) if rail is not None else None
+        pd = sp.port_driven if sp is not None else True
+        subs = None
+        if pd:
+            subs = {i.cell: SubModule(mods[i.cell], clock_bits.get(i.cell, frozenset()),
+                                      rail is not None and rail_of.get(i.cell) == rail,
+                                      const_bits.get(i.cell, frozenset()))
+                    for i in mods[m].instances if i.cell in mods}
+        ins = [q for q in mods[m].ports if mods[m].decls[q].kind == "input"]
         if sp is None:
-            continue
-        # A module's inputs are driven by its parent, except the top's
-        # (primary inputs, left alone as in a flat run).
-        ins = [] if m == top else [
-            q for q in mods[m].ports if mods[m].decls[q].kind == "input"]
-        new, st = buffer_fanout(out[a:b], cells_of[rail_of[m]], sp.cell,
-                                sp.input, sp.output, sp.max_fanout,
-                                driven_ports=ins,
-                                bundle_pins=sp.bundle_pins)
-        if st.nets:
-            out = out[:a] + new + out[b:]
-            per[m] = {"rail": rail_of[m], "cell": sp.cell,
-                      "max_fanout": sp.max_fanout, "nets": st.nets,
-                      "buffers": st.buffers, "worst_fanout": st.worst_fanout,
-                      "largest": [{"net": n, "fanout": f}
-                                  for n, f in st.top]}
-    return out, per
+            # Not buffered (another rail's, or no spec): scanned only, for
+            # the clock ports its parents need.
+            _, st = buffer_fanout(text[a:b], cells_of.get(rail, any_cells), "-", "-", "-",
+                                  1 << 60, driven_ports=ins, submodules=subs, parent=mods[m])
+        else:
+            # A module's inputs are driven by its parent; the top's
+            # (primary inputs) too with port_driven, else left alone as
+            # in a flat run.
+            new, st = buffer_fanout(text[a:b], cells_of[rail], sp.cell,
+                                    sp.input, sp.output, sp.max_fanout,
+                                    driven_ports=ins if (m != top or pd) else [],
+                                    bundle_pins=sp.bundle_pins,
+                                    submodules=subs, parent=mods[m])
+            if st.nets:
+                new_text[m] = new
+                per[m] = {"rail": rail, "cell": sp.cell,
+                          "max_fanout": sp.max_fanout, "nets": st.nets,
+                          "buffers": st.buffers, "worst_fanout": st.worst_fanout,
+                          "largest": [{"net": n, "fanout": f}
+                                      for n, f in st.top]}
+        clock_bits[m] = frozenset(
+            k for q in ins for k in map(_key, mods[m].decls[q].bits())
+            if k in st.clock_nets)
+        const_bits[m] = _const_outputs(mods[m], mods, const_bits)
+    # the changed modules spliced in, in one join (not one copy of the
+    # whole text per module)
+    pieces, pos = [], 0
+    for m, (a, b) in sorted(spans.items(), key=lambda kv: kv[1][0]):
+        if m in new_text:
+            pieces += [text[pos:a], new_text[m]]
+            pos = b
+    pieces.append(text[pos:])
+    return "".join(pieces), per
 
 
-def run_power(cfg, spec, power_summary: dict) -> dict:
+def run_power(cfg, spec, power_summary: dict, memo=None) -> dict:
     """The power flow's stage: buffer each module of the stitched OpenSTA
     netlist on its own, with its rail's libraries (the top and the glue on
     the default rail, each domain's modules on the domain's). Nets that
@@ -467,7 +715,8 @@ def run_power(cfg, spec, power_summary: dict) -> dict:
     `spec` is one FanoutSpec for every rail, or {rail: spec or None}
     (rail_specs): a module is buffered with the cell, pins and limit of
     the rail its instances live on, and checked against that rail's
-    libraries."""
+    libraries. `memo`: vnetlist.parse's, from the earlier stages of the
+    run (the Modules are only read here)."""
     from . import intent, profile as profile_mod, sta, vnetlist as vn
     d = cfg.design
     prof = profile_mod.load(d.profile)
@@ -476,7 +725,7 @@ def run_power(cfg, spec, power_summary: dict) -> dict:
         raise ValueError(f"fanout: {nl} is missing (needs sv2v)")
     top = d.top_module
     text = nl.read_text()
-    mods = vn.parse(text)
+    mods = vn.parse(text, memo)
     doms = intent.domain_infos(prof, prof.default_rail,
                                power_summary["domains"])
     rail_of = {m: prof.default_rail for m in sta.submodules(mods, top)}
@@ -510,7 +759,8 @@ def run_power(cfg, spec, power_summary: dict) -> dict:
                              f"{sp.output}")
         cells_of[rail] = cells
     out, per = buffer_modules(text, top, {m: r for m, r in rail_of.items()
-                                     if m not in shared}, cells_of, specs)
+                                     if m not in shared}, cells_of, specs,
+                              mods=mods)
     keep = cfg.synth_dir / f"{top}_prebuf_openroad.v"
     keep.write_text(text)
     nl.write_text(out)

@@ -543,12 +543,38 @@ more than `max_fanout` cell input pins, none of them a clock pin
 (`clock : true`; clock trees are CTS's), gets a balanced tree of the
 buffer cell. Loads are grouped in instance-name order, so pins of one
 hierarchy branch share a buffer, a stand-in for placement. The driver
-keeps its net, so ports and `assign`s that read it are untouched. Nets
-driven by a port are left alone. The unbuffered netlist is kept as
+keeps its net, so ports and `assign`s that read it are untouched. With
+`port_driven` (default `true`) the primary inputs drive their nets too,
+so a reset input fanning out to every flop gets a tree. The unbuffered
+netlist is kept as
 `<top>_prebuf_openroad.v`, and `<out>/fanout.json` lists the counts and
 the largest nets. P&R's `repair_design` rebuilds the trees on a real
 placement; this stage exists so that timing before P&R, and the swap
 driven by it, see realistic loads.
+
+**Port-driven nets.** In a hierarchical netlist (a power flow's stitched
+one, a block that keeps its outlined residual module) a net is also
+driven by a module input port or by an output port of a submodule
+instance (a module defined in the netlist; directions from its port
+declarations), and an input pin of a submodule instance is one load, like
+a cell pin. The tree then drives the submodule port, and the port's loads
+inside are buffered inside that module, once for all its instances. A net
+that a submodule drives (a reset computed in the outlined ABC residual
+module and fanned out by its parent to every flop) used to have no driver
+and was never buffered. This only adds buffering on nets over the limit:
+a net from one submodule port to one other has one load and is left alone.
+A submodule input port that reaches a clock pin inside it counts as a
+clock pin, so a net feeding only such ports stays with CTS. A submodule on
+another rail never joins a tree: its pins stay on the root net, and a net
+it drives is left alone. A submodule output that carries a constant (an
+outlined residual module's `assign out3 = 4'h0;`, also through `assign`
+copies and nested modules) drives nothing, so its net stays a constant
+net, as the tie-offs of the module itself do. A submodule port counts as one load whatever it
+drives inside, so a driver still sees up to `max_fanout` pins in its own
+module plus the root level of each tree behind the ports it drives (and
+an internal driver of an output port its own loads plus the parent's root
+level). `fanout_buffer: {port_driven: false}` restores the earlier,
+cell-only view (and leaves the top's inputs alone).
 
 **In a power flow** the stage runs after the intent step (crossings, UPF,
 level shifters) and before vt_swap, on the stitched OpenSTA netlist, one
@@ -557,7 +583,9 @@ the default rail), with the buffer of that module's rail (below). A
 submodule's input port counts as a driver: a domain's flops sit in its
 module and ABC's logic in a `_residual` submodule, so a flop's net fans
 out through a port, and its tree is built on the load side, inside the
-submodule. The top's own inputs are left alone, as in a flat run. Nets
+submodule. With `port_driven` (above) the top's inputs and the outputs
+of submodules on the module's rail drive nets too, and submodule input
+pins are loads. Nets
 that cross a domain boundary end on module ports, so the crossings and
 their level shifters stay as the intent step left them, and every buffer
 sits in a module of its domain (the UPF names module instances). A module
@@ -579,7 +607,7 @@ rails:
       fanout_buffer: {enabled: false}                # this rail is not buffered
 ```
 
-A rail's keys (`cell`, `input`, `output`, `max_fanout`) override the
+A rail's keys (`cell`, `input`, `output`, `max_fanout`, `bundle_pins`, `port_driven`) override the
 pack-level ones key by key, so a rail may change only the limit and keep
 the pack's cell; `enabled: false` turns the rail's buffering off. A flow
 config's `fanout_buffer:` is applied over every rail's spec, and

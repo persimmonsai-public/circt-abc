@@ -95,20 +95,27 @@ def strip_comments(text: str) -> str:
     return _COMMENT.sub(" ", text)
 
 
+_SPLIT_RX: Dict[str, "re.Pattern"] = {}
+
+
 def _split_top(s: str, sep: str) -> List[str]:
     """`s` split on `sep` outside (), {} and []."""
-    out, depth, cur = [], 0, []
-    for c in s:
+    # Visit only the brackets and separators (a regex scan), not every
+    # character: a stitched netlist's bodies are hundreds of MB.
+    rx = _SPLIT_RX.get(sep)
+    if rx is None:
+        rx = _SPLIT_RX[sep] = re.compile(r"[(){}\[\]" + re.escape(sep) + "]")
+    out, depth, start = [], 0, 0
+    for m in rx.finditer(s):
+        c = m.group()
         if c in "({[":
             depth += 1
         elif c in ")}]":
             depth -= 1
-        if c == sep and depth == 0:
-            out.append("".join(cur))
-            cur = []
-        else:
-            cur.append(c)
-    out.append("".join(cur))
+        elif depth == 0:            # the separator, outside brackets
+            out.append(s[start:m.start()])
+            start = m.end()
+    out.append(s[start:])
     return out
 
 
@@ -196,13 +203,25 @@ def parse_module(name: str, rest: str) -> Module:
     return mod
 
 
-def parse(text: str) -> Dict[str, Module]:
-    """{module name: Module} of every module in `text`, in file order."""
+def parse(text: str, memo: Optional[dict] = None) -> Dict[str, Module]:
+    """{module name: Module} of every module in `text`, in file order.
+    `memo` (a dict the caller keeps): a module whose text was parsed before
+    with the same memo is that earlier Module object, not a new parse (the
+    stages of a power flow each read the stitched netlist, most of its
+    modules unchanged). The objects are then shared: a caller that changes
+    a Module must change a copy."""
     out: Dict[str, Module] = {}
     for m in _MODULE.finditer(strip_comments(text)):
         if m.group(1) in out:
             raise NetlistError(f"module {m.group(1)} is defined twice")
-        out[m.group(1)] = parse_module(m.group(1), m.group(2))
+        if memo is None:
+            out[m.group(1)] = parse_module(m.group(1), m.group(2))
+            continue
+        key = (m.group(1), m.group(2))
+        mod = memo.get(key)
+        if mod is None:
+            mod = memo[key] = parse_module(*key)
+        out[m.group(1)] = mod
     return out
 
 
@@ -223,6 +242,9 @@ def module_spans(text: str) -> Dict[str, Tuple[int, int]]:
 # ---------------------------------------------------------------------------
 
 _CONST = re.compile(r"^(\d+)?'([sS]?)([bBhHdDoO])([0-9a-fA-FxXzZ_?]+)$")
+_DIGITS = re.compile(r"\d+")
+_SELECT = re.compile(r"(" + _IDENT + r")\s*(?:\[\s*(-?\d+)\s*(?::\s*(-?\d+)\s*)?\])?",
+                     re.S)
 
 
 def _const_bits(w: Optional[str], base: str, digits: str) -> List[Bit]:
@@ -257,6 +279,11 @@ def bits_of(expr: str, mod: Module) -> List[Bit]:
     e = expr.strip()
     if not e:
         return []
+    d = mod.decls.get(e)
+    if d is not None:
+        # a declared name (parse checked it is an identifier): the whole
+        # net, as the select below reads it; the common case in a netlist
+        return d.bits()
     if e.startswith("{") and e.endswith("}"):
         inner = e[1:-1].strip()
         rm = re.match(r"^(\d+)\s*(\{.*\})$", inner, re.S)
@@ -269,10 +296,9 @@ def bits_of(expr: str, mod: Module) -> List[Bit]:
     cm = _CONST.match(e.replace(" ", ""))
     if cm:
         return _const_bits(cm.group(1), cm.group(3), cm.group(4))
-    if re.fullmatch(r"\d+", e):
+    if _DIGITS.fullmatch(e):
         return _const_bits("32", "d", e)
-    sm = re.fullmatch(r"(" + _IDENT + r")\s*(?:\[\s*(-?\d+)\s*(?::\s*(-?\d+)\s*)?\])?",
-                      e, re.S)
+    sm = _SELECT.fullmatch(e)
     if not sm:
         raise NetlistError(f"module {mod.name}: unsupported expression {e!r}")
     name = sm.group(1)
@@ -286,10 +312,12 @@ def bits_of(expr: str, mod: Module) -> List[Bit]:
     if d.msb is None:
         raise NetlistError(f"module {mod.name}: {name} is a scalar; "
                            f"{e!r} selects a bit of it")
-    allbits = {i for _, i in d.bits()}
+    # the declared bits are every index from msb to lsb: a select is in
+    # range when both its ends are (no set of a wide bus's bits per select)
+    lo_d, hi_d = min(d.msb, d.lsb), max(d.msb, d.lsb)
     step = -1 if hi >= lo else 1
     sel = list(range(hi, lo + step, step))
-    if any(i not in allbits for i in sel):
+    if not (lo_d <= hi <= hi_d and lo_d <= lo <= hi_d):
         raise NetlistError(f"module {mod.name}: {e!r} is out of range")
     return [(name, i) for i in sel]
 

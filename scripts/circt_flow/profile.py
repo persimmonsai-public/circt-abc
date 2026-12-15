@@ -261,17 +261,21 @@ class Profile:
                        dont_use=list(r.dont_use), rail=name)
 
 
+_BRACE = re.compile(r"[{}]")
+
+
 def _block_end(text: str, open_brace: int) -> int:
     """Index just past the `}` matching the `{` at open_brace."""
+    # the braces alone (a regex scan), not every character in Python: a
+    # rail's liberties can be hundreds of MB
     depth = 0
-    for i in range(open_brace, len(text)):
-        c = text[i]
-        if c == "{":
+    for m in _BRACE.finditer(text, open_brace):
+        if text[m.start()] == "{":
             depth += 1
-        elif c == "}":
+        else:
             depth -= 1
             if depth == 0:
-                return i + 1
+                return m.end()
     raise ValueError("unbalanced braces in liberty")
 
 

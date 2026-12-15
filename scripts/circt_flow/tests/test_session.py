@@ -683,7 +683,9 @@ def test_shell_completion_of_attributes_and_option_names(flow, tmp_path):
             sys.modules["readline"] = saved
         else:
             del sys.modules["readline"]
-    assert names == ["syn.vt_swap.recover", "syn.vt_swap.recover_order"]
+    assert names == ["syn.vt_swap.recover", "syn.vt_swap.recover_batch",
+                     "syn.vt_swap.recover_batch_max", "syn.vt_swap.recover_order",
+                     "syn.vt_swap.recover_slack_ps"]
 
 
 def test_shell_as_a_real_process(tmp_path):

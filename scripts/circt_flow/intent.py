@@ -58,6 +58,7 @@ retention and power switches are not described.
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 from dataclasses import dataclass, field
@@ -286,17 +287,20 @@ class Design:
     def __init__(self, text: str, top: str, domains: Sequence[DomainInfo],
                  libs: Sequence[Path], ls_libs: Sequence[Path] = (),
                  shifters: Optional[Dict[str, Tuple[str, str]]] = None,
-                 black_boxes: Optional[Dict[str, Dict[str, str]]] = None):
+                 black_boxes: Optional[Dict[str, Dict[str, str]]] = None,
+                 mods: Optional[Dict[str, vn.Module]] = None):
         """`shifters`: {instance: (from domain, to domain)} of level
         shifters already in the top: their input side is in the first,
         their output side in the second. `black_boxes`: {module: {port:
         direction}} of the design's external modules no liberty defines
         (memory macros): their instances are in the domain they sit in, as
-        a cell's."""
+        a cell's. `mods`: vn.parse(text) when the caller has it already
+        (a multi-GB netlist takes minutes to parse)."""
         self.black_boxes = dict(black_boxes or {})
         self.text = text
         self.shifters = dict(shifters or {})
-        self.mods = vn.parse(text)
+        self._pin_dirs: Dict[Tuple[str, str], Optional[str]] = {}
+        self.mods = vn.parse(text) if mods is None else mods
         if top not in self.mods:
             raise IntentError(f"the netlist does not define {top}")
         self.top = top
@@ -330,6 +334,16 @@ class Design:
                               + ", ".join(missing[:10]))
 
     def pin_dir(self, cell: str, pin: str) -> Optional[str]:
+        # asked once per pin of the top (millions): answered once per
+        # (cell, pin)
+        k = (cell, pin)
+        try:
+            return self._pin_dirs[k]
+        except KeyError:
+            r = self._pin_dirs[k] = self._pin_dir(cell, pin)
+            return r
+
+    def _pin_dir(self, cell: str, pin: str) -> Optional[str]:
         if cell in self.mods:
             return self.mods[cell].port_dir(pin)
         c = self.cells.get(cell) or self.ls_cells.get(cell)
@@ -346,10 +360,12 @@ class Design:
         return self.inst_domain.get(ep[1], self.top_domain)
 
 
-def find_crossings(des: Design) -> List[Crossing]:
+def find_crossings(des: Design, conn=None) -> List[Crossing]:
     """Every (net, receiving domain) of the top module whose driver is in
-    another domain, in netlist order of the nets."""
-    nets, _ = vn.connectivity(des.tmod, des.pin_dir)
+    another domain, in netlist order of the nets. `conn`:
+    vn.connectivity(des.tmod, des.pin_dir), when the caller has it."""
+    nets, _ = (conn if conn is not None
+               else vn.connectivity(des.tmod, des.pin_dir))
     widths = vn.pin_widths(des.tmod)
     out: List[Crossing] = []
     seen = set()
@@ -401,19 +417,30 @@ def _safe(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", s).strip("_") or "n"
 
 
-def insert_level_shifters(des: Design, crossings: List[Crossing]
-                          ) -> Tuple[str, List[dict]]:
+def insert_level_shifters(des: Design, crossings: List[Crossing],
+                          conn=None) -> Tuple[str, List[dict]]:
     """The netlist text with a shifter on every crossing that needs one
     (rule != same_voltage): one per net and receiving domain, inserted in
-    the top module. Returns (text, [inserted shifter records])."""
+    the top module. Returns (text, [inserted shifter records]). `conn`:
+    vn.connectivity(des.tmod, des.pin_dir) before the insertion, when the
+    caller has it."""
     mod = des.tmod
-    nets, where = vn.connectivity(mod, des.pin_dir)
+    nets, where = (conn if conn is not None
+                   else vn.connectivity(mod, des.pin_dir))
     names = set(mod.decls) | {i.name for i in mod.instances}
-    # Each instance pin's bits (LSB first), to rewrite.
-    pin_bits: Dict[Tuple[str, str], List[vn.Bit]] = {}
+    # Each instance pin's connection; the bits (LSB first) of the pins a
+    # shifter rewrites, read when one does (a chip's top has millions).
+    conn_e: Dict[Tuple[str, str], str] = {}
     for i in mod.instances:
         for p, e in i.conns:
-            pin_bits[(i.name, p)] = list(reversed(vn.bits_of(e, mod)))
+            conn_e[(i.name, p)] = e
+    pin_bits: Dict[Tuple[str, str], List[vn.Bit]] = {}
+
+    def bits_at(key: Tuple[str, str]) -> List[vn.Bit]:
+        b = pin_bits.get(key)
+        if b is None:
+            b = pin_bits[key] = list(reversed(vn.bits_of(conn_e[key], mod)))
+        return b
     assign_bits = [(list(vn.bits_of(l, mod)), list(vn.bits_of(r, mod)))
                    for l, r in mod.assigns]
     new_insts: List[vn.Instance] = []
@@ -439,7 +466,7 @@ def insert_level_shifters(des: Design, crossings: List[Crossing]
         mod.decls[out_net] = vn.Decl(out_net, "wire")
         for ld in c.load_eps:
             if ld[0] == "pin":
-                bits = pin_bits[(ld[1], ld[2])]
+                bits = bits_at((ld[1], ld[2]))
                 bits[ld[3]] = (out_net, None)
                 continue
             # A top output port bit: rewrite the assign that drives it.
@@ -462,9 +489,22 @@ def insert_level_shifters(des: Design, crossings: List[Crossing]
                         "net": c.net, "input": vn.bit_str(src_bit),
                         "output": out_net, "from_domain": c.from_domain,
                         "to_domain": c.to_domain, "loads": c.loads})
+    # Every pin written back as expr_of its bits: a rewritten pin's new
+    # bits; any other's expression as expr_of(bits_of(e)) gives it, once per
+    # distinct expression (a declared scalar is its own name).
+    same: Dict[str, str] = {}
+
+    def unchanged(e: str) -> str:
+        r = same.get(e)
+        if r is None:
+            d = mod.decls.get(e)
+            r = same[e] = (e if d is not None and d.msb is None
+                           else vn.expr_of(vn.bits_of(e, mod), mod))
+        return r
     for i in mod.instances:
-        i.conns = [(p, e if (i.name, p) not in pin_bits else
-                    vn.expr_of(list(reversed(pin_bits[(i.name, p)])), mod))
+        i.conns = [(p, vn.expr_of(list(reversed(pin_bits[(i.name, p)])), mod)
+                    if (i.name, p) in pin_bits
+                    else unchanged(conn_e[(i.name, p)]))
                    for p, e in i.conns]
     mod.assigns = [(l, vn.expr_of(rb, mod))
                    for (l, _), (_, rb) in zip(mod.assigns, assign_bits)]
@@ -477,20 +517,25 @@ def insert_level_shifters(des: Design, crossings: List[Crossing]
 
 
 def check_equivalent(orig: str, shifted: str, top: str, pin_dir_orig,
-                     pin_dir_new, ls_cells: Dict[str, Tuple[str, str]]
-                     ) -> List[str]:
+                     pin_dir_new, ls_cells: Dict[str, Tuple[str, str]],
+                     parsed=None, spans=None, conns=None) -> List[str]:
     """Problems (empty: equivalent) between the unshifted and the shifted
     netlist, reading every instance of `ls_cells` ({cell: (in, out)}) in
     the shifted one as a buffer: every module but `top` must be unchanged,
     and in `top` the ports and the non-shifter instances (cells and pins)
     must be the same and each of their input pins and each output port
-    driven by the same source."""
-    a, b = vn.parse(orig), vn.parse(shifted)
+    driven by the same source. `parsed` (vn.parse of `orig` and of
+    `shifted`), `spans` (their vn.module_spans) and `conns` (the
+    connectivity of the two tops with these pin directions), when the
+    caller has them already."""
+    a, b = parsed if parsed is not None else (vn.parse(orig),
+                                              vn.parse(shifted))
     probs: List[str] = []
     if set(a) != set(b):
         probs.append("module sets differ: "
                      + ", ".join(sorted(set(a) ^ set(b))))
-    sa, sb = vn.module_spans(orig), vn.module_spans(shifted)
+    sa, sb = spans if spans is not None else (vn.module_spans(orig),
+                                              vn.module_spans(shifted))
     for m in a:
         if m != top and m in b and \
                 orig[slice(*sa[m])] != shifted[slice(*sb[m])]:
@@ -510,8 +555,8 @@ def check_equivalent(orig: str, shifted: str, top: str, pin_dir_orig,
         if ia[n].cell != ib[n].cell or \
                 [p for p, _ in ia[n].conns] != [p for p, _ in ib[n].conns]:
             probs.append(f"{top}: instance {n} changed cell or pins")
-    na, wa = vn.connectivity(ta, pin_dir_orig)
-    nb, wb = vn.connectivity(tb, pin_dir_new)
+    (na, wa), (nb, wb) = conns if conns is not None else (
+        vn.connectivity(ta, pin_dir_orig), vn.connectivity(tb, pin_dir_new))
 
     def source(nets, where, ep, ls, depth=0):
         """The driver of the net at endpoint `ep`, through shifters."""
@@ -774,10 +819,12 @@ def domain_infos(prof, top_rail: str, records: Sequence[dict]
 
 def run(cfg, prof, records: Sequence[dict], insert: bool = False,
         ground: str = "VSS",
-        black_boxes: Optional[Dict[str, Dict[str, str]]] = None) -> dict:
+        black_boxes: Optional[Dict[str, Dict[str, str]]] = None,
+        memo: Optional[dict] = None) -> dict:
     """Crossings, UPF, per-mode SDCs and (with `insert`) level shifters
     for a stitched power-flow run. Returns the record power_domains.json
-    keeps under `intent`."""
+    keeps under `intent`. `memo`: vnetlist.parse's, shared with the later
+    stages of the run (its Modules are never changed here)."""
     d = cfg.design
     top, out = d.top_module, cfg.out_dir
     nl = cfg.openroad_netlist
@@ -787,9 +834,19 @@ def run(cfg, prof, records: Sequence[dict], insert: bool = False,
     doms = domain_infos(prof, prof.default_rail, records)
     libs = prof.rails[prof.default_rail].liberties
     text = nl.read_text()
+    mods = vn.parse(text, memo)    # once: the shifted netlist reuses it
+    # the insertion rewrites the top: a copy, the parsed one stays as read
+    # (for the check, and shared through `memo`)
+    orig_top = mods[top] if top in mods else None
+    if orig_top is not None:
+        mods = dict(mods)
+        mods[top] = copy.deepcopy(orig_top)
     des = Design(text, top, doms, libs, prof.level_shifters,
-                 black_boxes=black_boxes)
-    crossings = find_crossings(des)
+                 black_boxes=black_boxes, mods=mods)
+    # the top's nets, once for the crossings, the insertion and the check
+    # (minutes on a top of a few million pins)
+    conn = vn.connectivity(des.tmod, des.pin_dir)
+    crossings = find_crossings(des, conn)
     need = [c for c in crossings if c.rule != "same_voltage"]
     print(f"[power] crossings: {len(crossings)} net(s) cross domains, "
           f"{len(need)} between different voltages")
@@ -812,17 +869,29 @@ def run(cfg, prof, records: Sequence[dict], insert: bool = False,
         if not prof.level_shifters:
             raise IntentError("power.insert_level_shifters: the tech pack "
                               "lists no level_shifters liberties")
-        shifted, inserted = insert_level_shifters(des, crossings)
+        shifted, inserted = insert_level_shifters(des, crossings, conn)
         keep = cfg.synth_dir / f"{top}_unshifted_openroad.v"
         keep.write_text(text)
+        # Only the top changed (insert_level_shifters splices it into the
+        # text): the other modules' parse is the unshifted one's, the top is
+        # parsed from its new text, as vn.parse(shifted) would.
+        spans = (vn.module_spans(text), vn.module_spans(shifted))
+        new_mods = dict(mods)
+        new_mods[top] = vn.parse(shifted[slice(*spans[1][top])], memo)[top]
+        old_mods = dict(mods)
+        old_mods[top] = orig_top
         new_des = Design(shifted, top, doms, libs, prof.level_shifters,
                          {r["instance"]: (r["from_domain"], r["to_domain"])
-                          for r in inserted}, black_boxes=black_boxes)
+                          for r in inserted}, black_boxes=black_boxes,
+                         mods=new_mods)
         ls_pins = {r["cell"]: shifter_pins(des.ls_cells[r["cell"]])
                    for r in inserted}
+        new_conn = vn.connectivity(new_des.tmod, new_des.pin_dir)
         probs = check_equivalent(text, shifted, top, des.pin_dir,
-                                 new_des.pin_dir, ls_pins)
-        left = [c for c in find_crossings(new_des)
+                                 new_des.pin_dir, ls_pins,
+                                 parsed=(old_mods, new_mods), spans=spans,
+                                 conns=(conn, new_conn))
+        left = [c for c in find_crossings(new_des, new_conn)
                 if c.rule != "same_voltage"]
         if probs:
             raise IntentError("level-shifter insertion changed the circuit:\n  "

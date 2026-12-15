@@ -60,6 +60,57 @@ _ASSIGN_CONST = re.compile(
 _PIN_CONST = re.compile(r"(\.\s*[A-Za-z_]\w*\s*\(\s*)1'[bhd]([01])(\s*\))")
 _MODULE = re.compile(r"^[ \t]*module[ \t]+(\\\S+|[A-Za-z_][\w$]*)", re.M)
 _ENDMODULE = re.compile(r"^[ \t]*endmodule\b", re.M)
+# a sized constant literal (4'h0, 1121'h0, 2'b01) anywhere in an expression
+_LIT = re.compile(r"\b(\d+)'([bhd])([0-9a-fA-F_]+)\b")
+# the forms tie_constants ties directly: a whole 1-bit assign, a whole 1-bit pin
+_ASSIGN_ONE = re.compile(r"^\s*assign\s+[^=]+=\s*1'[bhd][01]\s*;\s*$")
+SPLIT_PREFIX = "circt_size_k"
+
+
+def split_constants(text: str) -> Tuple[str, int]:
+    """`text` with every constant literal OpenROAD would drop turned into a
+    new wire SPLIT_PREFIX<n> driven bit by bit with 1-bit constant assigns
+    (which tie_constants then ties); returns (text, bits). That covers a
+    multi-bit literal (`assign o = 71'h0;`), a literal inside a concatenation
+    (`assign o = {a, 2'h0, b};`, `.D({1'b0, x})`) and a multi-bit pin constant
+    (`.A(4'h3)`); a whole 1-bit assign or pin constant is left as it is.
+    OpenROAD's Verilog reader keeps none of the others: their nets would be
+    undriven in the sized netlist."""
+    n, bits = [0], [0]
+
+    def wire(m, decls):
+        w, base, v = int(m.group(1)), m.group(2), m.group(3).replace("_", "")
+        val = int(v, {"b": 2, "h": 16, "d": 10}[base])
+        name = f"{SPLIT_PREFIX}{n[0]}"
+        n[0] += 1
+        bits[0] += w
+        decls.append(f"\twire [{w - 1}:0] {name};\n" + "".join(
+            f"\tassign {name}[{i}] = 1'b{(val >> i) & 1};\n" for i in range(w)))
+        return name
+
+    out = []
+    for line in text.splitlines(keepends=True):
+        s = line.lstrip()
+        if "'" not in line or not _LIT.search(line):
+            out.append(line)
+            continue
+        decls = []
+        if s.startswith("assign"):
+            if _ASSIGN_ONE.match(line):
+                out.append(line)
+                continue
+            lhs, rhs = line.split("=", 1)
+            line = lhs + "=" + _LIT.sub(lambda m: wire(m, decls), rhs)
+        elif not re.match(r"\s*(input|output|inout|wire|reg|module|parameter|localparam)\b", line):
+            # pin connections, wherever they sit on the line; a whole 1-bit
+            # constant (`.A(1'b0)`) is left to tie_constants
+            def pin(m):
+                if re.fullmatch(r"\s*1'[bhd][01]\s*", m.group(2)):
+                    return m.group(0)
+                return m.group(1) + _LIT.sub(lambda k: wire(k, decls), m.group(2)) + m.group(3)
+            line = re.sub(r"(\.\s*[A-Za-z_]\w*\s*\()([^()]*)(\))", pin, line)
+        out.append("".join(decls) + line)
+    return "".join(out), bits[0]
 
 
 def _cell_pin(spec: str, what: str) -> Tuple[str, str]:
@@ -70,12 +121,14 @@ def _cell_pin(spec: str, what: str) -> Tuple[str, str]:
 
 
 def tie_constants(text: str, tie: dict) -> Tuple[str, int]:
-    """`text` with every single-bit constant assign (`assign n = 1'b0;`) and
-    every constant pin connection (`.A(1'b0)`) driven by a tie cell
+    """`text` with every constant (single-bit assigns `assign n = 1'b0;` and
+    pin connections `.A(1'b0)` directly, every other literal after
+    split_constants has made it single-bit assigns) driven by a tie cell
     instance named TIE_PREFIX<n> instead; returns (text, ties). A pin
     constant gets a new net `circt_size_tie_<n>_y` in its module."""
     hi = _cell_pin(tie.get("hi", ""), "hi")
     lo = _cell_pin(tie.get("lo", ""), "lo")
+    text, _ = split_constants(text)
     n = [0]
 
     def inst(indent, val, net):
@@ -123,7 +176,7 @@ def untie(text: str, tie: dict) -> Tuple[str, int]:
     pat = re.compile(
         r"^([ \t]*)(" + "|".join(re.escape(c) for c in cells) + r")[ \t]+"
         r"(\\\S*" + TIE_PREFIX + r"\d+\S*|" + TIE_PREFIX + r"\d+)[ \t]*"
-        r"\(\s*\.(\w+)\s*\(\s*(\\\S+\s|[^()\s]+)\s*\)\s*\)\s*;", re.M)
+        r"\(\s*\.(\w+)\s*\(\s*(\\\S+\s(?:\[\d+\])?|[^()\s]+)\s*\)\s*\)\s*;", re.M)
     count = [0]
 
     def sub(m):
@@ -200,6 +253,14 @@ def tcl(spec: SizeSpec, netlist: Path, top: str, sdc: Path, out: Path,
     if spec.repair_design:
         if spec.max_fanout:
             t += f"set_max_fanout {spec.max_fanout} [current_design]\n"
+        # No -pre_placement, on purpose. Without it repair_design only resizes
+        # an unplaced netlist; with it, it also runs its gain-based buffering
+        # over the whole netlist (-buffer_gain 0 does not turn that off). With
+        # no wires before placement every such buffer is only an extra stage:
+        # on a processor core block, -pre_placement buffered most of the
+        # design's nets for a handful of fanout violations and left the worst
+        # slack several times worse than resizing alone. Fanout violations are
+        # fixed by the fanout stage (fanout.py) before this step.
         t += "repair_design -max_utilization 100\nrec $rf design\n"
     if spec.repair_tns is not None and spec.repair_tns >= 0:
         # repair_timing stops when it cannot improve the worst endpoint any

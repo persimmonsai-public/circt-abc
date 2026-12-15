@@ -47,7 +47,7 @@ LEGACY_ENV_REMOVED_IN = 14
 # procedure bumps it with every public release (doc/options.md, "Release
 # procedure"); tests/test_options.py fails once it reaches
 # LEGACY_ENV_REMOVED_IN while any option still has a legacy variable.
-CURRENT_RELEASE = 15
+CURRENT_RELEASE = 16
 
 LEGACY_PREFIXES = ("CIRCT_FLOW_", "CIRCT_VT_")
 
@@ -951,7 +951,10 @@ _VT_HELP = {
     "ladder_cap": "ladder token the fix stops at",
     "allow_footprint_change": "allow ladder moves that change area",
     "ladder_escalate": "closing pass lifts the cap to this token",
-    "close_margin_ps": "closing pass target (ps)"}
+    "close_margin_ps": "closing pass target (ps)",
+    "recover_slack_ps": "recovery tries only cells with at least this setup slack (ps)",
+    "recover_batch": "cells in a recovery pass's first batch",
+    "recover_batch_max": "recovery batches double, while all their cells stay, up to this"}
 
 _POST_HELP = {
     "recover_block": "off unless set; '<regex>@<ps>': after the pair recovery, cells whose instance name matches go down to "
@@ -972,6 +975,7 @@ _PNR_RECIPE_KEYS = (
 # their section's parser; the remaining pnr: keys by the P&R recipe).
 _YAML_TYPES = {
     "syn.fanout_buffer.enabled": ("bool",), "syn.fanout_buffer.bundle_pins": ("bool",),
+    "syn.fanout_buffer.port_driven": ("bool",),
     "syn.fanout_buffer.cell": ("str",), "syn.fanout_buffer.input": ("str",),
     "syn.fanout_buffer.output": ("str",), "syn.fanout_buffer.max_fanout": ("int", (1, None)),
     "syn.sta.image": ("str",), "syn.vt_swap.ladder_cap": ("str",),
@@ -1096,7 +1100,8 @@ _req("syn.shifters.window_count syn.shifters.window_copy_cost syn.shifters.windo
      ("syn.shifters.early", True), ("syn.shifters.direct_decode", True),
      ("syn.shifters.form", "window"))
 _req("syn.datapath.outline_ids", ("syn.datapath.outline", True))
-_req("syn.fanout_buffer.enabled syn.fanout_buffer.bundle_pins syn.fanout_buffer.input "
+_req("syn.fanout_buffer.enabled syn.fanout_buffer.bundle_pins syn.fanout_buffer.port_driven "
+     "syn.fanout_buffer.input "
      "syn.fanout_buffer.output syn.fanout_buffer.max_fanout", ("syn.fanout_buffer.cell", "BUFX"))
 _req("syn.post_map_sweep.stubs", ("syn.post_map_sweep.enable", True))
 _req("syn.abc.partition.group_map syn.abc.partition.group_by_depth "
