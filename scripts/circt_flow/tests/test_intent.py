@@ -439,3 +439,93 @@ def test_power_options(mv_pack):
                                   "instances": ["u_lo"]}]}, prof, "f")
     with pytest.raises(PowerError, match="unknown key 'isolation'"):
         parse_power({"domains": [], "isolation": 1}, prof, "f")
+
+
+def test_run_reuses_parse_and_nets(mv_pack, tmp_path):
+    # intent.run parses the netlist once and finds the top's nets once per
+    # top (a stitched chip is minutes per parse): the shifted netlist, the
+    # shifters and the check are those of the fresh parse of each netlist
+    import types
+    prof = profile.load(mv_pack)
+    out = tmp_path / "out"
+    (out / "1_synth").mkdir(parents=True)
+    nl = out / "1_synth" / "top_openroad.v"
+    nl.write_text(NETLIST)
+    d = types.SimpleNamespace(top_module="top", time_unit="1ns",
+                              clock_port=None, effective_modes=lambda: [])
+    cfg = types.SimpleNamespace(design=d, out_dir=out, openroad_netlist=nl,
+                                synth_dir=out / "1_synth",
+                                config_path=tmp_path / "flow.yaml")
+    recs = [{"name": "lo", "rail": "LO", "module": "lo_core",
+             "netlist_instances": ["u_lo"]},
+            {"name": "h2", "rail": "HI2", "module": "hi2_core",
+             "netlist_instances": ["u_h2"]}]
+    memo: dict = {}
+    rec = intent.run(cfg, prof, recs, insert=True, memo=memo)
+    # the memo's Modules are as parsed: the insertion changed a copy of the
+    # top; the shifted netlist's parse with the memo is its fresh parse
+    assert vn.parse(NETLIST, memo) == vn.parse(NETLIST)
+    assert vn.parse(nl.read_text(), memo) == vn.parse(nl.read_text())
+    assert vn.parse(nl.read_text(), memo)["lo_core"] is vn.parse(NETLIST, memo)["lo_core"]
+    # the same steps, each on its own fresh parse
+    des = design(prof)
+    want, ins = intent.insert_level_shifters(des, intent.find_crossings(des))
+    assert nl.read_text() == want
+    assert rec["level_shifters"]["inserted"] == ins
+    assert (out / "1_synth" / "top_unshifted_openroad.v").read_text() == NETLIST
+    # the shifted top parsed from its own text is vn.parse's
+    sp = vn.module_spans(want)
+    assert vn.parse(want[slice(*sp["top"])])["top"] == vn.parse(want)["top"]
+    # the check with the reused parse and nets is the check without them
+    new = design(prof, want, {r["instance"]: (r["from_domain"], r["to_domain"])
+                              for r in ins})
+    pins = {"TLSHL": ("A", "Y"), "TLSLH": ("A", "Y")}
+    bad = want.replace(".a({a_1_ls_lo, b_ls_lo})", ".a({b_ls_lo, a_1_ls_lo})")
+    for text in (want, bad):
+        b = vn.parse(text)
+        nb = design(prof, text, {r["instance"]: (r["from_domain"],
+                                                 r["to_domain"]) for r in ins})
+        a = vn.parse(NETLIST)
+        got = intent.check_equivalent(
+            NETLIST, text, "top", des.pin_dir, nb.pin_dir, pins,
+            parsed=(a, b), spans=(vn.module_spans(NETLIST),
+                                  vn.module_spans(text)),
+            conns=(vn.connectivity(a["top"], des.pin_dir),
+                   vn.connectivity(b["top"], nb.pin_dir)))
+        assert got == intent.check_equivalent(NETLIST, text, "top",
+                                              des.pin_dir, nb.pin_dir, pins)
+    assert intent.check_equivalent(NETLIST, bad, "top", des.pin_dir,
+                                   new.pin_dir, pins) != []
+
+
+def test_split_top_and_selects():
+    # _split_top visits brackets and separators only: the same pieces as a
+    # character walk, for every bracket kind and nesting
+    import random
+
+    def walk(s, sep):
+        out, depth, cur = [], 0, []
+        for c in s:
+            if c in "({[":
+                depth += 1
+            elif c in ")}]":
+                depth -= 1
+            if c == sep and depth == 0:
+                out.append("".join(cur))
+                cur = []
+            else:
+                cur.append(c)
+        out.append("".join(cur))
+        return out
+    rnd = random.Random(7)
+    for _ in range(20000):
+        s = "".join(rnd.choice("ab(){}[];,. \\\n") for _ in range(rnd.randint(0, 24)))
+        for sep in ";,":
+            assert vn._split_top(s, sep) == walk(s, sep), (s, sep)
+    # a select is in range when both ends are, on either bit order
+    m = vn.parse("module m (a, b);\n input [7:4] a;\n input [0:3] b;\nendmodule\n")["m"]
+    assert vn.bits_of("a[6:4]", m) == [("a", 6), ("a", 5), ("a", 4)]
+    assert vn.bits_of("b[1:3]", m) == [("b", 1), ("b", 2), ("b", 3)]
+    for bad in ("a[8]", "a[3]", "a[8:5]", "a[5:3]", "b[4]", "b[3:4]", "b[-1:0]"):
+        with pytest.raises(vn.NetlistError, match="out of range"):
+            vn.bits_of(bad, m)

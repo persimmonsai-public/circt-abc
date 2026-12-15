@@ -213,6 +213,8 @@ class db_syn_fanout_buffer:
     """pre-placement fanout buffering"""
     output: str
     """pre-placement fanout buffering"""
+    port_driven: bool
+    """pre-placement fanout buffering"""
 
 class db_syn_library:
     """namespace syn.library"""
@@ -488,8 +490,14 @@ class db_syn_vt_swap:
     """paths per iteration"""
     recover: Any
     """recover leakage"""
+    recover_batch: Any
+    """cells in a recovery pass's first batch"""
+    recover_batch_max: Any
+    """recovery batches double, while all their cells stay, up to this"""
     recover_order: Any
     """inst | leak"""
+    recover_slack_ps: Any
+    """recovery tries only cells with at least this setup slack (ps)"""
     sens_frac: Any
     """sensitivity fix fraction"""
 

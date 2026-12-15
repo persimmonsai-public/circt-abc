@@ -569,3 +569,32 @@ def test_flop_overhead_skips_excluded_flops(flop_lib):
     assert r["cell"] == "TSTDFF_FAST" and r["flops_considered"] == 1
     with pytest.raises(ModeError, match="no flop"):
         modes.flop_overhead([flop_lib], exclude=["TSTDFF*"])
+
+
+def test_block_end_brace_scan():
+    # the matching brace found by a scan of the braces alone, as a walk of
+    # every character finds it; unbalanced text is refused
+    import random
+    from circt_flow.profile import _block_end
+
+    def walk(text, i0):
+        depth = 0
+        for i in range(i0, len(text)):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+        raise ValueError("unbalanced braces in liberty")
+    rnd = random.Random(3)
+    for _ in range(20000):
+        t = "".join(rnd.choice("{}ab ;") for _ in range(rnd.randint(1, 20)))
+        i0 = rnd.randrange(len(t))
+        try:
+            want = walk(t, i0)
+        except ValueError:
+            with pytest.raises(ValueError, match="unbalanced"):
+                _block_end(t, i0)
+            continue
+        assert _block_end(t, i0) == want

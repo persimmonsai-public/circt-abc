@@ -10,7 +10,7 @@ The legacy `CIRCT_FLOW_*` / `CIRCT_VT_*` option variables were accepted, with a 
 
 ## Release procedure
 
-Every public release bumps `CURRENT_RELEASE` in `scripts/circt_flow/options.py` (now 15) in the same commit as the release.
+Every public release bumps `CURRENT_RELEASE` in `scripts/circt_flow/options.py` (now 16) in the same commit as the release.
 
 Options marked pack-only are recorded from the tech pack's `flow:` section for the record; `--set` and `options:` refuse them.
 
@@ -162,6 +162,7 @@ An option value that contains commas (a list) must not travel through `sbatch --
 | `syn.fanout_buffer.input` | str | unset | flow.yaml fanout_buffer.input |  | pre-placement fanout buffering Needs: syn.fanout_buffer.cell set. |
 | `syn.fanout_buffer.max_fanout` | int [1, ] | unset | flow.yaml fanout_buffer.max_fanout |  | pre-placement fanout buffering Needs: syn.fanout_buffer.cell set. |
 | `syn.fanout_buffer.output` | str | unset | flow.yaml fanout_buffer.output |  | pre-placement fanout buffering Needs: syn.fanout_buffer.cell set. |
+| `syn.fanout_buffer.port_driven` | bool | unset | flow.yaml fanout_buffer.port_driven |  | pre-placement fanout buffering Needs: syn.fanout_buffer.cell set. |
 | `syn.library.dont_use_structural` | bool | False | stage the pass commands of the stages and of run_pass: --liberty-dont-use |  | the profile's dont_use patterns also keep the structural mapping passes off those cells (circt-abc-opt --liberty-dont-use); without it only ABC's library leaves them out. A multibit register spec that would use an excluded cell is refused. A list written for ABC can leave a pass without any cell of a kind (no clock-gating cell: nothing is gated) |
 | `syn.library.slow_cell_filter.load_ff` | object | unset | pack flow.slow_cell_filter.load_ff |  | pack flow.slow_cell_filter key (recorded; the flow's own control is syn.library.slow_cell_ratio) Pack-only. |
 | `syn.library.slow_cell_filter.ratio` | object | unset | pack flow.slow_cell_filter.ratio |  | pack flow.slow_cell_filter key (recorded; the flow's own control is syn.library.slow_cell_ratio) Pack-only. |
@@ -290,7 +291,10 @@ An option value that contains commas (a list) must not travel through `sbatch --
 | `syn.vt_swap.max_iter` | object | unset | flow.yaml vt_swap.max_iter |  | fix iterations |
 | `syn.vt_swap.paths` | object | unset | flow.yaml vt_swap.paths |  | paths per iteration |
 | `syn.vt_swap.recover` | object | unset | flow.yaml vt_swap.recover |  | recover leakage |
+| `syn.vt_swap.recover_batch` | object | unset | flow.yaml vt_swap.recover_batch |  | cells in a recovery pass's first batch |
+| `syn.vt_swap.recover_batch_max` | object | unset | flow.yaml vt_swap.recover_batch_max |  | recovery batches double, while all their cells stay, up to this |
 | `syn.vt_swap.recover_order` | object | unset | flow.yaml vt_swap.recover_order |  | inst / leak |
+| `syn.vt_swap.recover_slack_ps` | object | unset | flow.yaml vt_swap.recover_slack_ps |  | recovery tries only cells with at least this setup slack (ps) |
 | `syn.vt_swap.sens_frac` | object | unset | flow.yaml vt_swap.sens_frac |  | sensitivity fix fraction |
 | `syn.wire_model.cap_base_ff` | object | unset | flow.yaml wire_model.cap_base_ff |  | pre-placement wire model |
 | `syn.wire_model.cap_per_fanout_ff` | object | unset | flow.yaml wire_model.cap_per_fanout_ff |  | pre-placement wire model |

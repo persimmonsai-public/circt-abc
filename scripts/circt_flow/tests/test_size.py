@@ -1,5 +1,6 @@
 """syn.size (size.py): constants held by tie cells across OpenROAD, the
 OpenROAD script, the record, and the options. OpenROAD itself is not run."""
+import re
 from pathlib import Path
 
 import pytest
@@ -183,3 +184,28 @@ def test_rounds_repeat_repair_timing():
                      Path("/s"), Path("/o"), Path("/r"))
     assert one.count("repair_timing -setup") == 1 and three.count("repair_timing -setup") == 3
     assert three.index("write_verilog") > three.rindex("repair_timing")
+
+
+def test_split_constants_makes_every_dropped_literal_single_bit():
+    src = ("module m (a, o, p);\n\tinput a;\n\toutput [3:0] o;\n\toutput [2:0] p;\n"
+           "\tassign o = 4'h5;\n\tassign p = {a, 2'b10};\n\tassign q = 1'b1;\n"
+           "\tCELL u (.A(2'b01), .B(1'b0), .C({1'b1, a}));\nendmodule\n")
+    out, bits = size.split_constants(src)
+    assert bits == 4 + 2 + 2 + 1                       # o, the 2-bit term, .A, the 1-bit term in .C
+    assert "assign q = 1'b1;" in out                   # a whole 1-bit assign is left to tie_constants
+    assert ".B(1'b0)" in out                            # so is a whole 1-bit pin
+    assert re.search(r"assign circt_size_k0\[0\] = 1'b1;", out) and re.search(r"assign circt_size_k0\[1\] = 1'b0;", out)
+    assert "4'h5" not in out and "2'b10" not in out and "2'b01" not in out and "{1'b1" not in out
+
+
+def test_tie_constants_ties_multibit_and_concatenated_constants():
+    src = "module m (a, o, p);\n\tinput a;\n\toutput [1:0] o;\n\toutput [1:0] p;\n\tassign o = 2'h2;\n\tassign p = {a, 1'b1};\nendmodule\n"
+    text, n = size.tie_constants(src, TIE)
+    assert n == 3                                       # 2 bits of o, 1 bit inside the concatenation
+    assert "'h" not in text and "1'b" not in text
+
+
+def test_untie_accepts_an_escaped_name_with_a_bit_select():
+    written = "module m ();\n TL circt_size_tie_7 (.Y(\\u_x/circt_size_k0 [3]));\nendmodule\n"
+    text, n = size.untie(written, TIE)
+    assert n == 1 and "assign \\u_x/circt_size_k0 [3] = 1'b0;" in text

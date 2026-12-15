@@ -22,12 +22,25 @@ corrects both with real timing, in one OpenSTA session:
      cannot hurt hold.
   2. Recover (unless recover is off): every instance not at the slowest
      flavour, the ones step 1 moved and the ones ABC chose, steps one
-     flavour slower, in batches of 256 that stay if the worst slack holds
+     flavour slower, in batches that stay if the worst slack holds
      at >= min(margin, the slack after step 1) (and, when step 1 did not
      reach the margin, the total negative slack at its value after step
-     1) and are otherwise undone and halved; passes repeat until nothing
-     moves. This returns leakage
-     wherever a fast cell is not needed.
+     1) and are otherwise undone and halved. A batch starts at
+     recover_batch cells (256) and doubles after one whose cells all stay,
+     up to recover_batch_max (8192): a timing check costs about the same
+     for a large batch as for a small one. After a full pass, the next
+     passes take only the cells the pass before moved; when one moves
+     nothing, a full pass (over the cells still above the slowest flavour)
+     looks again, and recovery ends with a full pass that moves nothing.
+     This returns leakage wherever a fast cell is not needed.
+
+A module the netlist instantiates more than once is one definition: the
+written netlist can give a cell only one flavour in all its occurrences.
+So every swap (fix, hold undo, recovery) changes the cell in every
+occurrence of its module, and each such group is moved once; the slack the
+swap reports is then the slack of the netlist it writes. (Changing one
+occurrence alone, as OpenSTA's replace_cell does, was lost at
+write_verilog unless it was the occurrence written.)
 
 The flavour regex captures the token in a cell name (default `_([A-Z]+)$`).
 It may have several groups for a ladder over more than one axis (Vt and
@@ -79,7 +92,8 @@ VT_SWAP_KEYS = {"enabled", "false_from", "paths", "max_iter", "recover",
                 "margin_ps", "keep_clock_cells", "false_to", "fix",
                 "sens_frac", "recover_order", "ladder_cap",
                 "allow_footprint_change", "ladder_escalate", "close_margin_ps",
-                "flop_cap"}
+                "flop_cap", "recover_slack_ps", "recover_batch",
+                "recover_batch_max"}
 
 
 
@@ -109,7 +123,7 @@ set changed 1
 while {$changed} {
   set keyed {}
   foreach inst [get_cells -hierarchical *] {
-    if {[flav_index [get_property $inst ref_name]] > 0 && ![is_clock_cell $inst] && [regexp -- $opt_blk_re [get_full_name $inst]]} {
+    if {[flav_index [get_property $inst ref_name]] > 0 && ![is_clock_cell $inst] && [vt_rep $inst] && [regexp -- $opt_blk_re [get_full_name $inst]]} {
       lappend keyed [list [leak_of [get_property $inst ref_name]] $inst]
     }
   }
@@ -296,7 +310,7 @@ if {%(sens)d || "%(esc)s" ne ""} {
           if {$inst eq "" || $inst eq "NULL"} { continue }
           if {[$inst liberty_cell] eq "NULL"} { continue }
           if {[is_clock_cell $inst]} { continue }
-          dict set seen [get_full_name $inst] $inst
+          dict set seen [vt_key $inst] $inst
         }
       }
       set scored {}
@@ -307,7 +321,7 @@ if {%(sens)d || "%(esc)s" ne ""} {
         if {$to eq ""} { continue }
         set t1 [tns]
         set w1 [wns]
-        replace_cell $inst [lib_cell_of $from]
+        vt_replace $inst [lib_cell_of $from]
         set gain [expr {($t1 - $t0) + ($w1 - $w)}]
         if {$gain <= 1e-6} { continue }
         set dl [expr {[leak_of $to] - [leak_of $from]}]
@@ -334,13 +348,13 @@ if {%(sens)d || "%(esc)s" ne ""} {
           foreach pin [[$pe path] pins] {
             set inst [$pin instance]
             if {$inst eq "" || $inst eq "NULL"} { continue }
-            dict set onhold [get_full_name $inst] 1
+            dict set onhold [vt_key $inst] 1
           }
         }
         set kept {}
         foreach m $moved {
           if {[dict exists $onhold [lindex $m 1]]} {
-            replace_cell [lindex $m 0] [lib_cell_of [lindex $m 2]]
+            vt_replace [lindex $m 0] [lib_cell_of [lindex $m 2]]
             dict set frozen [lindex $m 1] 1
             puts $rec "hold $it [lindex $m 1] [lindex $m 2] [lindex $m 3]"
           } else { lappend kept $m }
@@ -352,7 +366,7 @@ if {%(sens)d || "%(esc)s" ne ""} {
       if {[llength $moved] > 0 && $why eq "" && [wns] <= $w + 1e-6 &&
           [tns] <= $t0 + 1e-6} { set why setup }
       if {$why ne ""} {
-        foreach m $moved { replace_cell [lindex $m 0] [lib_cell_of [lindex $m 2]] }
+        foreach m $moved { vt_replace [lindex $m 0] [lib_cell_of [lindex $m 2]] }
         puts $rec "iter $it [format %%.6f $w] moved 0 undone [llength $moved] $why"
         break
       }
@@ -457,6 +471,18 @@ class VtSwapSpec:
     # A ladder token above which the swap never moves a flop (cell names
     # matching DFF); "" is no cap. Option syn.vt_swap.flop_cap / post.flop_cap.
     flop_cap: str = ""
+    # Recovery tries only cells whose worst setup slack (over their pins, and
+    # over every occurrence of a shared module) is at least this (ps). None:
+    # every cell not at the slowest flavour. On a design that does not close,
+    # recovery keeps the total negative slack, so a cell on any failing path
+    # cannot move and is only tried (alone, after its batch halves down to
+    # it): the filter skips those tries.
+    recover_slack_ps: Optional[float] = None
+    # Recovery batches: the first holds recover_batch cells; a batch whose
+    # cells all stay doubles the next, up to recover_batch_max; a batch that
+    # loses a cell starts the next one over.
+    recover_batch: int = 256
+    recover_batch_max: int = 8192
 
 
 def false_to_sdc(false_to) -> str:
@@ -536,6 +562,17 @@ def parse_vt_swap(d, where) -> VtSwapSpec:
             or mg != mg or mg == float("inf"):
         raise VtSwapError(f"{where}: vt_swap.margin_ps must be a number of "
                           "ps >= 0")
+    rs = d.get("recover_slack_ps")
+    if rs is not None and (isinstance(rs, bool) or not isinstance(rs, (int, float))
+                           or rs != rs or rs == float("inf")):
+        raise VtSwapError(f"{where}: vt_swap.recover_slack_ps must be a number "
+                          "of ps")
+    rb, rbm = d.get("recover_batch", 256), d.get("recover_batch_max", 8192)
+    for k, v in (("recover_batch", rb), ("recover_batch_max", rbm)):
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            raise VtSwapError(f"{where}: vt_swap.{k} must be a whole number >= 1")
+    if rbm < rb:
+        raise VtSwapError(f"{where}: vt_swap.recover_batch_max must be >= recover_batch")
     check_leakage_keys(d, f"{where}: vt_swap")
     return VtSwapSpec(d.get("enabled", True), tuple(ff), d.get("paths", 200),
                       d.get("max_iter", 30), d.get("recover", True),
@@ -545,7 +582,9 @@ def parse_vt_swap(d, where) -> VtSwapSpec:
                       bool(d.get("allow_footprint_change", False)),
                       d.get("ladder_escalate", ""),
                       float(d.get("close_margin_ps", 0.0)),
-                      d.get("flop_cap", ""))
+                      d.get("flop_cap", ""),
+                      None if rs is None else float(rs),
+                      rb, rbm)
 
 
 def parse_flavours(d, where) -> Optional[dict]:
@@ -653,6 +692,71 @@ proc lib_cell_of {name} {
   if {[llength $c] == 0} { return "" }
   return [lindex $c 0]
 }
+# Shared modules. A module the netlist instantiates more than once (itself,
+# or under another such module) has one definition, and write_verilog writes
+# it once, from one of its occurrences: a cell changed in a single occurrence
+# is lost from the written netlist (or, in the occurrence written, given to
+# every other one). So a swap is a change to the module: vt_replace changes
+# the cell in every occurrence, the fix and the hold rule key a cell by its
+# group (vt_key), and recovery moves each group once (vt_rep). The session's
+# timing is then the written netlist's.
+set vt_occ [dict create]
+foreach h [get_cells -quiet -hierarchical -filter "is_hierarchical == true" *] {
+  dict lappend vt_occ [get_property $h ref_name] $h
+}
+set vt_n 0
+foreach m [dict keys $vt_occ] {
+  if {[llength [dict get $vt_occ $m]] < 2} { dict unset vt_occ $m } else { incr vt_n [llength [dict get $vt_occ $m]] }
+}
+set vt_grp [dict create]
+proc vt_shared_parent {inst} {
+  # The module of `inst`'s parent when that module is shared, else "".
+  global vt_occ
+  if {[dict size $vt_occ] == 0} { return "" }
+  set p [$inst parent]
+  if {$p eq "" || $p eq "NULL"} { return "" }
+  set m [get_property $p ref_name]
+  if {[dict exists $vt_occ $m]} { return $m }
+  return ""
+}
+proc vt_group {inst} {
+  # `inst` in every occurrence of its module, the first occurrence first.
+  global vt_occ vt_grp
+  set m [vt_shared_parent $inst]
+  if {$m eq ""} { return [list $inst] }
+  set nm [get_name $inst]
+  set k [list $m $nm]
+  if {[dict exists $vt_grp $k]} { return [dict get $vt_grp $k] }
+  set g {}
+  foreach h [dict get $vt_occ $m] {
+    set i [sta::find_instance "[get_full_name $h]/$nm"]
+    if {$i eq "" || $i eq "NULL" || [$i parent] ne $h} {
+      set i ""
+      set it [$h child_iterator]
+      while {[$it has_next]} {
+        set c [$it next]
+        if {[get_name $c] eq $nm} { set i $c; break }
+      }
+      $it finish
+      if {$i eq ""} { error "vt_swap: [get_full_name $inst]: no instance $nm in [get_full_name $h] (module $m)" }
+    }
+    lappend g $i
+  }
+  dict set vt_grp $k $g
+  return $g
+}
+# A cell's group name: the full name of its first occurrence.
+proc vt_key {inst} { return [get_full_name [lindex [vt_group $inst] 0]] }
+# 1 for the cell that stands for its group (each unshared cell stands for itself).
+proc vt_rep {inst} {
+  global vt_occ
+  set m [vt_shared_parent $inst]
+  if {$m eq ""} { return 1 }
+  return [expr {[lindex [dict get $vt_occ $m] 0] eq [$inst parent]}]
+}
+proc vt_replace {inst lc} {
+  foreach i [vt_group $inst] { replace_cell $i $lc }
+}
 # A swap's veto: 1 lets `inst` go from cell `from` to cell `to`. The
 # default allows every swap; the post-layout stage (hooks below) vetoes
 # clock-network cells and footprint changes.
@@ -708,7 +812,7 @@ proc move {inst dir} {
     set n [flav_swap $ref $k2]
     set lc [lib_cell_of $n]
     if {$lc ne "" && [eco_ok $inst $ref $n]} {
-      replace_cell $inst $lc
+      vt_replace $inst $lc
       return $n
     }
   }
@@ -723,6 +827,7 @@ set t0 [clock milliseconds]
 proc lap {what} { global rec t0; puts $rec "time $what [expr {([clock milliseconds] - $t0) / 1000.0}]"; flush $rec }
 set wns0 [wns]
 lap timed
+puts $rec "shared [dict size $vt_occ] $vt_n"
 set whs0 [whs]
 puts $rec "start [format %%.6f $wns0] [total_negative_slack -max] [format %%.6f $whs0]"
 # 1. Fix. An iteration that does not improve the worst slack (faster
@@ -744,7 +849,7 @@ for {set it 0} {$it < $bulk_iters} {incr it} {
       if {$inst eq "" || $inst eq "NULL"} { continue }
       if {[$inst liberty_cell] eq "NULL"} { continue }
       if {[is_clock_cell $inst]} { continue }
-      dict set seen [get_full_name $inst] $inst
+      dict set seen [vt_key $inst] $inst
     }
   }
   set moved {}
@@ -763,13 +868,13 @@ for {set it 0} {$it < $bulk_iters} {incr it} {
       foreach pin [[$pe path] pins] {
         set inst [$pin instance]
         if {$inst eq "" || $inst eq "NULL"} { continue }
-        dict set onhold [get_full_name $inst] 1
+        dict set onhold [vt_key $inst] 1
       }
     }
     set kept {}
     foreach m $moved {
       if {[dict exists $onhold [lindex $m 1]]} {
-        replace_cell [lindex $m 0] [lib_cell_of [lindex $m 2]]
+        vt_replace [lindex $m 0] [lib_cell_of [lindex $m 2]]
         dict set frozen [lindex $m 1] 1
         puts $rec "hold $it [lindex $m 1] [lindex $m 2] [lindex $m 3]"
       } else { lappend kept $m }
@@ -793,7 +898,7 @@ for {set it 0} {$it < $bulk_iters} {incr it} {
     }
   }
   if {$why ne ""} {
-    foreach m $moved { replace_cell [lindex $m 0] [lib_cell_of [lindex $m 2]] }
+    foreach m $moved { vt_replace [lindex $m 0] [lib_cell_of [lindex $m 2]] }
     puts $rec "iter $it [format %%.6f $w] moved 0 undone [llength $moved] $why"
     break
   }
@@ -815,10 +920,17 @@ puts $rec "fixed [format %%.6f $wns1] [total_negative_slack -max] [format %%.6f 
 # 2. Recover, in batches: a batch of cells moves one step slower at once
 # and stays if the worst slack holds; else it is undone and halved. Timing
 # updates then scale with the cells that must stay fast, not with all.
+# Timing checks made (and their milliseconds), for the record's recdone lines.
+set hold_n 0
+set hold_ms 0
 proc holds {floor tfloor} {
-  if {[wns] < $floor - 1e-6} { return 0 }
-  if {$tfloor ne "" && [tns] < $tfloor - 1e-6} { return 0 }
-  return 1
+  global hold_n hold_ms
+  incr hold_n
+  set h0 [clock milliseconds]
+  set ok 1
+  if {[wns] < $floor - 1e-6} { set ok 0 } elseif {$tfloor ne "" && [tns] < $tfloor - 1e-6} { set ok 0 }
+  incr hold_ms [expr {[clock milliseconds] - $h0}]
+  return $ok
 }
 proc try_down {lst floor tfloor} {
   global rec
@@ -832,10 +944,11 @@ proc try_down {lst floor tfloor} {
   if {[holds $floor $tfloor]} {
     foreach d $done {
       puts $rec "down [get_full_name [lindex $d 0]] [lindex $d 1] [lindex $d 2]"
+      lappend ::rec_moved [lindex $d 0]
     }
     return [llength $done]
   }
-  foreach d $done { replace_cell [lindex $d 0] [lib_cell_of [lindex $d 1]] }
+  foreach d $done { vt_replace [lindex $d 0] [lib_cell_of [lindex $d 1]] }
   if {[llength $done] == 1} { return 0 }
   set insts {}
   foreach d $done { lappend insts [lindex $d 0] }
@@ -843,16 +956,59 @@ proc try_down {lst floor tfloor} {
   return [expr {[try_down [lrange $insts 0 [expr {$h - 1}]] $floor $tfloor]
                 + [try_down [lrange $insts $h end] $floor $tfloor]}]
 }
+# recover_slack_ps: recovery candidates need this worst pin slack (every
+# occurrence of a shared module); "" takes every cell.
+set rec_slack "%(rslack)s"
+set rec_batch %(rbatch)d
+set rec_batch_max %(rbmax)d
+proc rec_slack_ok {inst} {
+  global rec_slack
+  if {$rec_slack eq ""} { return 1 }
+  foreach i [vt_group $inst] {
+    foreach p [get_pins -of_objects $i] {
+      set s [get_property $p slack_max]
+      if {$s ne "" && $s < $rec_slack} { return 0 }
+    }
+  }
+  return 1
+}
 if {%(recover)d} {
   set floor [expr {$wns1 < $margin ? $wns1 : $margin}]
   # A design the fix did not close keeps its total negative slack too.
   set tfloor [expr {$wns1 < $margin ? [tns] : ""}]
-  set changed 1
-  while {$changed} {
+  set rec_moved {}
+  set full 1
+  unset -nocomplain elig
+  while {1} {
+    # A full pass scans every cell; the next passes only the cells the pass
+    # before moved down (each can go one more step). When such a pass moves
+    # nothing, a full pass looks again: cells slowed down load their drivers
+    # less, so cells that lacked slack before may have it now. Recovery ends
+    # with a full pass that moves nothing.
+    set p0 [clock milliseconds]
+    # The first full pass keeps the cells that can ever be candidates (not
+    # at the slowest flavour, not clock cells, standing for their group);
+    # a later full pass looks only at those still above the slowest flavour.
+    if {![info exists elig]} {
+      set elig {}
+      foreach inst [get_cells -hierarchical *] {
+        if {[flav_index [get_property $inst ref_name]] > 0 && ![is_clock_cell $inst] && [vt_rep $inst]} { lappend elig $inst }
+      }
+      set pool $elig
+    } elseif {$full} {
+      set e2 {}
+      foreach inst $elig { if {[flav_index [get_property $inst ref_name]] > 0} { lappend e2 $inst } }
+      set elig $e2
+      set pool $elig
+    } else { set pool $rec_moved }
+    set rec_moved {}
     set cand {}
-    foreach inst [get_cells -hierarchical *] {
-      if {[flav_index [get_property $inst ref_name]] > 0 && ![is_clock_cell $inst]} { lappend cand $inst }
+    foreach inst $pool {
+      if {[flav_index [get_property $inst ref_name]] > 0 && [rec_slack_ok $inst]} { lappend cand $inst }
     }
+    puts $rec "recpass [llength $cand]"; flush $rec
+    set p1 [clock milliseconds]
+    set hold_n 0; set hold_ms 0
     if {$recover_leak} {
       set keyed {}
       foreach inst $cand { lappend keyed [list [leak_of [get_property $inst ref_name]] $inst] }
@@ -865,9 +1021,22 @@ if {%(recover)d} {
       set cand [concat $sq $cb]
     }
     set changed 0
-    for {set i 0} {$i < [llength $cand]} {incr i 256} {
-      incr changed [try_down [lrange $cand $i [expr {$i + 255}]] $floor $tfloor]
+    # Batches start at rec_batch cells and double while every cell of one
+    # stays (up to rec_batch_max); a batch that loses a cell starts over.
+    set bs $rec_batch
+    for {set i 0} {$i < [llength $cand]} {} {
+      set chunk [lrange $cand $i [expr {$i + $bs - 1}]]
+      incr i [llength $chunk]
+      set n [try_down $chunk $floor $tfloor]
+      incr changed $n
+      if {$n == [llength $chunk]} { set bs [expr {min(2 * $bs, $rec_batch_max)}] } else { set bs $rec_batch }
     }
+    # recdone <full 1|0> <cells looked at> <candidates> <moved> <timing checks> <their s> <scan s> <batches s>
+    set p2 [clock milliseconds]
+    puts $rec "recdone $full [llength $pool] [llength $cand] $changed $hold_n [expr {$hold_ms / 1000.0}] [expr {($p1 - $p0) / 1000.0}] [expr {($p2 - $p1) / 1000.0}]"
+    flush $rec
+    if {$changed == 0 && $full} { break }
+    set full [expr {$changed == 0}]
   }
 }
 # 2b. Pair recovery (opt-in): a cell the plain recovery could not move down
@@ -877,7 +1046,7 @@ for {set pr 0} {$pr < $opt_pass && %(recover)d && $recover_swap > 0} {incr pr} {
   set floor2 [expr {$floor2 < $floor ? $floor2 : $floor}]
   set cand {}
   foreach inst [get_cells -hierarchical *] {
-    if {[flav_index [get_property $inst ref_name]] > 0 && ![is_clock_cell $inst]} {
+    if {[flav_index [get_property $inst ref_name]] > 0 && ![is_clock_cell $inst] && [vt_rep $inst]} {
       lappend cand [list [leak_of [get_property $inst ref_name]] $inst]
     }
   }
@@ -905,7 +1074,7 @@ for {set pr 0} {$pr < $opt_pass && %(recover)d && $recover_swap > 0} {incr pr} {
       foreach pe [find_timing_paths -path_delay max -group_path_count 1 -sort_by_slack] {
         foreach pin [[$pe path] pins] {
           set i2 [$pin instance]
-          if {$i2 eq "" || $i2 eq "NULL" || $i2 eq $inst} { continue }
+          if {$i2 eq "" || $i2 eq "NULL" || [vt_key $i2] eq [vt_key $inst]} { continue }
           if {[$i2 liberty_cell] eq "NULL" || [is_clock_cell $i2]} { continue }
           set r2 [get_property $i2 ref_name]
           set t2 [move $i2 1]
@@ -915,12 +1084,12 @@ for {set pr 0} {$pr < $opt_pass && %(recover)d && $recover_swap > 0} {incr pr} {
             set w2 [wns]
             if {$w2 > $bw} { set bw $w2; set best [list $i2 $r2 $t2]; set bc $cost }
           }
-          replace_cell $i2 [lib_cell_of $r2]
+          vt_replace $i2 [lib_cell_of $r2]
         }
       }
       if {$best eq ""} { break }
       lassign $best i2 r2 t2
-      replace_cell $i2 [lib_cell_of $t2]
+      vt_replace $i2 [lib_cell_of $t2]
       lappend ups $best; set spent [expr {$spent + $bc}]
       if {[holds $floor2 $tfloor]} { set okp 1; break }
     }
@@ -929,8 +1098,8 @@ for {set pr 0} {$pr < $opt_pass && %(recover)d && $recover_swap > 0} {incr pr} {
       foreach u $ups { puts $rec "up pair [get_full_name [lindex $u 0]] [lindex $u 1] [lindex $u 2]" }
       incr npair; continue
     }
-    foreach u [lreverse $ups] { replace_cell [lindex $u 0] [lib_cell_of [lindex $u 1]] }
-    replace_cell $inst [lib_cell_of $ref]
+    foreach u [lreverse $ups] { vt_replace [lindex $u 0] [lib_cell_of [lindex $u 1]] }
+    vt_replace $inst [lib_cell_of $ref]
   }
   puts $rec "pairrec singles $ndone pairs $npair"
 }
@@ -956,6 +1125,15 @@ def sdc_for(period_ps: float, clock: str, false_from: Sequence[str] = (),
             "set_output_delay 0 -clock clk [all_outputs]\n"
             + "".join(f"set_false_path -from [get_ports {p}]\n"
                       for p in false_from))
+
+
+def sta_threads() -> int:
+    """The OpenSTA session's thread count: the CPUs this process may run
+    on (its affinity: a Slurm job's allocation), at least one."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
 
 
 def sta_problems(stdout: str, flavour_re: str):
@@ -987,7 +1165,9 @@ def swap(netlist: Path, top: str, out: Path, libs: Sequence[Path],
          wire_model=None, wire_scales=None,
          layout: Optional["LayoutSpec"] = None,
          keep_clock_cells: bool = False,
-         flop_cap: str = "") -> dict:
+         flop_cap: str = "", changes: Optional[dict] = None,
+         recover_slack: Optional[float] = None,
+         recover_batch: tuple = (256, 8192)) -> dict:
     """Swap flavours in `netlist` (see the module docstring); writes `out`
     and returns the record. With `layout` (a LayoutSpec: SPEF, propagated
     clocks, clock-network and footprint vetoes) the swap runs on a placed
@@ -1000,7 +1180,10 @@ def swap(netlist: Path, top: str, out: Path, libs: Sequence[Path],
     `wire_model` (wire_model.WireModel) puts an expected wire on every net,
     for the whole session: the fix and recovery steps size against it.
     `wire_scales` ({"": Scale} or {"-max": setup, "-min": hold}, from
-    wire_scales()) scales it to the corners' wire RC."""
+    wire_scales()) scales it to the corners' wire RC. `changes`, a dict,
+    receives the swapped instances ({module: {instance: new cell}}, what
+    cell_changes(netlist, out) reads back), for a caller that would
+    otherwise read both netlists again."""
     from . import wire_model as wire_mod
     out = Path(out).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1069,18 +1252,27 @@ def swap(netlist: Path, top: str, out: Path, libs: Sequence[Path],
                      "keep_clk": int(keep_clock_cells),
                      # flop_cap: the option syn.vt_swap.flop_cap /
                      # post.flop_cap (the caller resolves it)
-                     "fcap": flop_cap or ""}
+                     "fcap": flop_cap or "",
+                     # recover_slack_ps, in the libraries' time unit
+                     "rslack": "" if recover_slack is None
+                     else "%g" % recover_slack,
+                     "rbatch": recover_batch[0], "rbmax": recover_batch[1]}
             + "exit\n")
         local = os.environ.get("OPENSTA")
+        # OpenSTA's delay calculation and arrival/required search run on
+        # threads (levelized, each vertex on its own: the same numbers, so
+        # the same swaps); a thread per CPU this process may use (Slurm's
+        # allocation), not the session's default of one
+        thr = ["-threads", str(sta_threads())]
         if local:
-            cmd = [local, "-no_init", "-no_splash", "-exit", str(tcl)]
+            cmd = [local, "-no_init", "-no_splash", *thr, "-exit", str(tcl)]
         else:
             mounts = sorted({str(f.parent) for f in [*files, *rc_files]}
                             | {str(td), str(out.parent)})
             cmd = ["docker", "run", "--rm", "-u",
                    f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
                    *[x for m in mounts for x in ("-v", f"{m}:{m}")],
-                   image, STA_BIN, "-no_init", "-no_splash", "-exit",
+                   image, STA_BIN, "-no_init", "-no_splash", *thr, "-exit",
                    str(tcl)]
         from . import provenance_settings as _ps, stages as _st
         _st.record_step("vt_swap", *cmd, f"vt_swap.tcl sha256 {_ps.text_sha(tcl.read_text())}")
@@ -1126,11 +1318,24 @@ def swap(netlist: Path, top: str, out: Path, libs: Sequence[Path],
             res.setdefault("eco_stat", {})[w[1]] = int(w[2])
         elif w[0] == "time":
             res.setdefault("seconds", {})[w[1]] = float(w[2])
+        elif w[0] == "recdone":
+            res.setdefault("recovery_passes", []).append(
+                {"full": w[1] == "1", "looked_at": int(w[2]), "candidates": int(w[3]),
+                 "moved": int(w[4]), "checks": int(w[5]), "check_s": float(w[6]),
+                 "scan_s": float(w[7]), "batches_s": float(w[8])})
+        elif w[0] == "shared" and int(w[1]):
+            # modules instantiated more than once, and their occurrences:
+            # each swap there changed every occurrence (the module)
+            res["shared_modules"] = {"modules": int(w[1]),
+                                     "occurrences": int(w[2])}
     # OpenSTA's write_verilog renames and merges nets; keep the original
     # netlist byte for byte except the swapped instances' cell types.
     orig = Path(netlist).read_text()
     new_cells = cell_changes(orig, out.read_text())
-    out.write_text(retype(orig, new_cells))
+    swapped = retype(orig, new_cells)
+    out.write_text(swapped)
+    if changes is not None:
+        changes.update(new_cells)
     res["instances_changed"] = sum(len(v) for v in new_cells.values())
     if layout is not None and recover and getattr(layout, "recover_block_re", ""):
         st = res.get("eco_stat", {})
@@ -1144,11 +1349,11 @@ def swap(netlist: Path, top: str, out: Path, libs: Sequence[Path],
                   file=sys.stderr)
     if rail_flavours:
         res["flavours_before"] = rail_flavour_counts(orig, rail_flavours)
-        res["flavours_after"] = rail_flavour_counts(out.read_text(),
+        res["flavours_after"] = rail_flavour_counts(swapped,
                                                     rail_flavours)
     else:
         res["flavours_before"] = flavour_counts(orig, tokens, flavour_re)
-        res["flavours_after"] = flavour_counts(out.read_text(), tokens,
+        res["flavours_after"] = flavour_counts(swapped, tokens,
                                                flavour_re)
     return res
 
@@ -1224,15 +1429,28 @@ def retype(text: str, new_cells: dict) -> str:
     return "".join(pieces)
 
 
+# line boundaries str.splitlines() honours besides \n
+_OTHER_EOL = re.compile("[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
 def rail_flavour_counts(text: str, rail_flavours: dict) -> dict:
     """{<rail>.<token>: instances} over the chip view's <rail>__<cell>
     names, each rail by its own flavour list."""
     out = {}
+    # A netlist whose only line break is \n (as every writer here makes
+    # them): the rail's lines in one regex scan, the same lines splitlines()
+    # and a match per line pick, at a fraction of the time on a large chip
+    # view. Any other line boundary splitlines() knows: that way.
+    plain = not _OTHER_EOL.search(text)
     for r, f in sorted(rail_flavours.items()):
         if not f:
             continue
-        sub = "\n".join(l for l in text.splitlines()
-                        if re.match(r"\s*" + re.escape(r) + r"__", l))
+        if plain:
+            sub = "\n".join(re.findall(r"^[^\S\n]*" + re.escape(r) + r"__.*",
+                                       text, re.M))
+        else:
+            sub = "\n".join(l for l in text.splitlines()
+                            if re.match(r"\s*" + re.escape(r) + r"__", l))
         out.update({f"{r}.{t}": n for t, n in
                     flavour_counts(sub, f["tokens"], f["re"]).items()})
     return out
@@ -1378,7 +1596,10 @@ def run(cfg, spec: VtSwapSpec) -> dict:
                wire_scales=wire_scales(d, prof.setup_corner,
                                        hold if hold_libs else None),
                layout=layout, keep_clock_cells=spec.keep_clock_cells,
-               flop_cap=flop_cap)
+               flop_cap=flop_cap,
+               recover_slack=None if spec.recover_slack_ps is None
+               else spec.recover_slack_ps / unit_ps(d.time_unit),
+               recover_batch=(spec.recover_batch, spec.recover_batch_max))
     out.replace(nl)
     res.update({"mode": tight.name, "libs": [str(l) for l in libs],
                 "setup_corner": prof.setup_corner, "hold_corner": hold,
@@ -1393,10 +1614,12 @@ def run(cfg, spec: VtSwapSpec) -> dict:
     return res
 
 
-def run_power(cfg, spec: VtSwapSpec, power_summary: dict) -> dict:
+def run_power(cfg, spec: VtSwapSpec, power_summary: dict,
+              memo: Optional[dict] = None) -> dict:
     """The power flow's stage: swap on the chip view (see the module
     docstring); rewrites the stitched OpenSTA netlist in place and returns
-    the record (also <out>/vt_swap.json)."""
+    the record (also <out>/vt_swap.json). `memo`: vnetlist.parse's, from
+    the earlier stages of the run (the Modules are only read here)."""
     from . import intent, options, profile as profile_mod, sta, vnetlist as vn
     from .modes import unit_ps
     d = cfg.design
@@ -1408,7 +1631,7 @@ def run_power(cfg, spec: VtSwapSpec, power_summary: dict) -> dict:
     text = nl.read_text()
     keep = cfg.synth_dir / f"{top}_preswap_openroad.v"
     keep.write_text(text)
-    mods = vn.parse(text)
+    mods = vn.parse(text, memo)
     tmod = mods[top]
     doms = intent.domain_infos(prof, prof.default_rail,
                                power_summary["domains"])
@@ -1479,6 +1702,7 @@ def run_power(cfg, spec: VtSwapSpec, power_summary: dict) -> dict:
            "unswapped_netlist": str(keep),
            "netlist": str(nl), "shared_modules": shared, "modes": {}}
     cur = chip
+    changed: dict = {}
     for k, m in enumerate(order):
         sdc_text = Path(sdcs[m.name]).read_text() + "".join(
             f"set_false_path -from [get_ports {p}]\n"
@@ -1493,14 +1717,22 @@ def run_power(cfg, spec: VtSwapSpec, power_summary: dict) -> dict:
                    wire_model=d.wire_model,
                    wire_scales=wire_scales(d, corner,
                                            hold if hold_libs else None),
-                   flop_cap=options.of(cfg)["syn.vt_swap.flop_cap"])
+                   flop_cap=options.of(cfg)["syn.vt_swap.flop_cap"],
+                   changes=changed if k == 0 else None,
+                   recover_slack=None if spec.recover_slack_ps is None
+                   else spec.recover_slack_ps / unit_ps(d.time_unit),
+                   recover_batch=(spec.recover_batch, spec.recover_batch_max))
         rec["modes"][m.name] = res
         print(f"[vt_swap] chip, mode {m.name}"
               + (" (fix only)" if k else "") + f": {summary(res)}")
         cur = out
     # Back to the stitched netlist: strip the rail prefixes, retype.
     new_cells: dict = {}
-    for m, diff in cell_changes(chip.read_text(), cur.read_text()).items():
+    # one mode: its swap's own changes (cell_changes(chip, cur) would read
+    # the two large views again for the same answer); more: chip -> last
+    if len(order) != 1:
+        changed = cell_changes(chip.read_text(), cur.read_text())
+    for m, diff in changed.items():
         if m in shared or m not in prefix:
             continue
         pre = f"{prefix[m]}__"

@@ -568,16 +568,52 @@ def verilog_modules(text: str) -> Dict[str, Tuple[List[str], str]]:
     return out
 
 
-def _instances_of(body: str, module: str) -> List[Tuple[str, List[str]]]:
-    """(instance name, connected port names) of each `module` instance."""
+def _instances_of(body: str, module: str, at: Optional[List[int]] = None
+                  ) -> List[Tuple[str, List[str]]]:
+    """(instance name, connected port names) of each `module` instance.
+    `at`: the positions where a line names `module` (_named_in), in order;
+    the matches are then tried there alone, which finds what a scan of the
+    whole body finds: every match starts at such a position (the earliest
+    line start of its leading whitespace), a failed try fails at every line
+    start of that whitespace too, and one inside an earlier match is
+    skipped as the scan skips it."""
     res = []
     rx = re.compile(r"^\s*" + re.escape(module)
                     + r"\s+(?:#\s*\(.*?\)\s*)?(\\\S+|\w+)\s*\((.*?)\);",
                     re.M | re.S)
-    for m in rx.finditer(body):
+
+    def tried():
+        end = 0
+        for p in at:
+            if p < end:
+                continue
+            m = rx.match(body, p)
+            if m:
+                end = m.end()
+                yield m
+    for m in (rx.finditer(body) if at is None else tried()):
         conn = re.sub(r"//[^\n]*", "", m.group(2))
         res.append((m.group(1), re.findall(r"\.(\\\S+|\w+)\s*\(", conn)))
     return res
+
+
+def _named_in(bodies, names) -> Dict[object, Dict[str, List[int]]]:
+    """{key: {name: positions}} for {key: body}: where a line of the body
+    starts with one of `names` (a word of its own: whitespace after it),
+    each position the earliest line start of the whitespace before it.
+    Every match of _instances_of starts at one of these: a module named in
+    no line of a body is not instantiated there, and the others are tried
+    at these positions alone. One pass per body, not one per name."""
+    out: Dict[object, Dict[str, List[int]]] = {k: {} for k in bodies}
+    if not names:
+        return out
+    rx = re.compile(r"^\s*(" + "|".join(re.escape(n) for n in
+                                         sorted(names, key=len, reverse=True))
+                    + r")(?=\s)", re.M)
+    for k, b in bodies.items():
+        for m in rx.finditer(b):
+            out[k].setdefault(m.group(1), []).append(m.start())
+    return out
 
 
 def stitch(remainder: str, top: str, domains: Dict[str, str],
@@ -612,14 +648,18 @@ def stitch(remainder: str, top: str, domains: Dict[str, str],
                 bodies[(mod, m)] = dm[m][1]
             part_mods[mod] = dm
     insts: Dict[str, List[str]] = {}
+    # which part modules each body can instantiate: the per-module scans
+    # below then read only the bodies that name the module
+    named = _named_in(bodies, list(domains) + list(units))
     for kind, parts in (("domain module", domains), ("unit", units)):
         for mod in parts:
             ports = set(part_mods[mod][mod][0])
             found, anywhere = [], False
             for (owner, name), body in bodies.items():
-                if owner == mod:
+                at = named[(owner, name)].get(mod)
+                if owner == mod or at is None:
                     continue
-                for inst, conn in _instances_of(body, mod):
+                for inst, conn in _instances_of(body, mod, at):
                     anywhere = True
                     bad = sorted(set(conn) - ports)
                     if bad:
@@ -630,7 +670,9 @@ def stitch(remainder: str, top: str, domains: Dict[str, str],
                     if owner == "remainder" and name == top:
                         found.append(inst)
             if kind == "domain module":
-                if not any(_instances_of(b, mod) for _, b in rem.values()):
+                if not any(_instances_of(b, mod, named[("remainder", m)][mod])
+                           for m, (_, b) in rem.items()
+                           if mod in named[("remainder", m)]):
                     raise PowerError(f"stitch: the remainder does not "
                                      f"instantiate domain module {mod}")
                 insts[mod] = found
@@ -758,6 +800,21 @@ def _sub_run(parent, flow_yaml: Path, out: Path):
     return sub
 
 
+_RAIL_CELLS: Dict[tuple, frozenset] = {}
+
+
+def _rail_cells(libs) -> frozenset:
+    """techpack.liberty_cells(libs), read once per set of liberties (as
+    they are on disk) in a process: every part on a rail checks against
+    the same ones, which can be hundreds of MB of liberty text."""
+    from .techpack import liberty_cells
+    key = tuple((str(p), os.stat(p).st_mtime_ns, os.stat(p).st_size)
+                for p in libs)
+    if key not in _RAIL_CELLS:
+        _RAIL_CELLS[key] = frozenset(liberty_cells(libs))
+    return _RAIL_CELLS[key]
+
+
 def _cells_outside(netlist: Path, libs, skip=(), black_boxes=()
                    ) -> Tuple[int, List[str], Dict[str, int]]:
     """(cell instances, cell types not in `libs`, {black box: instances})
@@ -765,8 +822,7 @@ def _cells_outside(netlist: Path, libs, skip=(), black_boxes=()
     and `skip`, the black-boxed domain modules and units, are not cells;
     `black_boxes`, the design's own external modules that no liberty of
     the rail defines, such as memory macros, are counted apart)."""
-    from .techpack import liberty_cells
-    cells = liberty_cells(libs)
+    cells = _rail_cells(libs)
     text = netlist.read_text()
     mods = set(verilog_modules(text)) | set(skip)
     n, unknown, boxes = 0, set(), {}
@@ -1149,13 +1205,16 @@ def run(cfg, pnr: bool = False) -> Path:
     # 5. Power intent: crossings, UPF, per-mode SDCs, and (opt-in) level
     #    shifters in the OpenSTA netlist. Needs that netlist (sv2v).
     from . import intent
+    # the netlist parse, shared by the stages below: each reads the stitched
+    # netlist again, most of its modules as the stage before left them
+    memo: dict = {}
     if cfg.openroad_netlist.exists():
         summary["intent"] = intent.run(
             cfg, prof, records,
             black_boxes={m: p for m, p in extern_ports(text).items()
                          if m in externs},
             insert=opts.get("insert_level_shifters", False),
-            ground=opts.get("ground", "VSS"))
+            ground=opts.get("ground", "VSS"), memo=memo)
         js.write_text(json.dumps(summary, indent=2) + "\n")
     elif opts.get("insert_level_shifters"):
         raise PowerError("power.insert_level_shifters needs the "
@@ -1173,7 +1232,7 @@ def run(cfg, pnr: bool = False) -> Path:
                                   d.fanout_override, "power flow")
         if any(sp is not None for sp in specs.values()):
             summary["fanout"] = str(cfg.out_dir / "fanout.json")
-            fanout.run_power(cfg, specs, summary)
+            fanout.run_power(cfg, specs, summary, memo=memo)
             js.write_text(json.dumps(summary, indent=2) + "\n")
 
     # 7. Threshold-voltage swap per domain (opt-in).
@@ -1184,7 +1243,7 @@ def run(cfg, pnr: bool = False) -> Path:
             raise PowerError("vt_swap needs the OpenSTA-compatible netlist "
                              "(sv2v)")
         summary["vt_swap"] = str(cfg.out_dir / "vt_swap.json")
-        vtswap.run_power(cfg, vspec, summary)
+        vtswap.run_power(cfg, vspec, summary, memo=memo)
         js.write_text(json.dumps(summary, indent=2) + "\n")
 
     # 8. Multi-corner multi-mode STA (opt-in).

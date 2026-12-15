@@ -106,6 +106,49 @@ against ORFS's own synthesis are next.
 
 ## Changes in this release
 
+Release 16: vt_swap correctness and runtime, a faster power-flow final
+stitch, and fanout and sizing fixes. Four changes alter results where
+they apply (first four items); the new options are off by default except
+the recovery batches, whose defaults are the new behaviour.
+
+* Fix, vt_swap and modules instantiated more than once: a swap now changes
+  the cell in every occurrence of its module. Before, it changed one
+  occurrence, but `write_verilog` writes each module once, so swaps in
+  other occurrences were lost from the written netlist (and a swap in the
+  written one reached all of them): the swap's reported timing was not its
+  netlist's. A netlist without such modules is swapped as before; the
+  record gains a `shared` line.
+* vt_swap leakage recovery, batches: a batch starts at `recover_batch`
+  cells (256) and doubles after one whose cells all stay, up to
+  `recover_batch_max` (8192); after a full pass, the next passes take only
+  the cells just moved, and a full pass (over the cells still above the
+  slowest flavour) looks again when one moves nothing. Same end timing,
+  cells tried in other groupings; on a large two-rail design recovery ran
+  about 8x faster. `recover_batch_max: 256` restores fixed batches. The
+  record lists each pass (`recovery_passes`).
+* Fix, fanout buffering (`fanout_buffer:`), port-driven nets
+  (`port_driven`, on by default): in a hierarchical netlist a net driven
+  by a module input port or a submodule's output port is buffered like a
+  cell-driven one (see [doc/techpacks.md](doc/techpacks.md)); before, such
+  a net (a reset computed in an outlined residual module and fanned out by
+  its parent) was never buffered. `port_driven: false` restores the
+  cell-only view.
+* Fix, sizing (`syn.size.*`): multi-bit and concatenated constants are held
+  by tie cells while OpenROAD runs (its reader drops them), and escaped bit
+  selects are untied afterwards. `repair_design` still runs without
+  `-pre_placement`, on purpose (the source says why).
+* vt_swap: `recover_slack_ps` (off by default): recovery tries only cells
+  whose worst setup slack, in every occurrence, is at least this. On a
+  design that does not close timing, recovery otherwise tries every cell
+  on a failing path and does not finish.
+* vt_swap: OpenSTA runs with a thread per CPU the process may use (the
+  same swaps for any thread count).
+* Power flow: the final stitch is about 2x faster with byte-identical
+  outputs (one pass per module body to find part instances, a liberty
+  brace scan, a netlist parse reused across intent, fanout and vt_swap).
+
+## Changes in release 15
+
 Release 15: retiming, mapping and sizing options for retimed datapaths and
 control logic. Every new option is off by default: a design that mapped
 under release 14 with the same options gets the same stage commands. Three

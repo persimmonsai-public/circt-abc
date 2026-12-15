@@ -129,6 +129,18 @@ def test_swap_meets_a_tight_clock_and_recovers(tmp_path):
     res, cells = run(period, recover=True)
     assert res["end"]["wns"] >= -1e-6
     assert sum(not c.endswith("_R") for c in cells) <= up_only
+    # The record lists the recovery passes; the last is a full pass that
+    # moves nothing, and every cell moved down is in one pass's count.
+    rp = res["recovery_passes"]
+    assert rp[0]["full"] and rp[-1]["full"] and rp[-1]["moved"] == 0
+    assert sum(p["moved"] for p in rp) == len(res["down"])
+    # One cell per batch (no growth) reaches the same timing floor.
+    out1 = tmp_path / "out_batch1.v"
+    res1 = vtswap.swap(nl, "chain", out1, libs, tokens, fre,
+                       vtswap.sdc_for(period, "clk", ["d"]), recover=True,
+                       recover_batch=(1, 1))
+    assert res1["end"]["wns"] >= -1e-6
+    assert all(p["checks"] >= p["moved"] for p in res1["recovery_passes"])
     # A margin: the swap keeps 20 ps of slack in hand (ns libraries).
     res, mcells = run(period, recover=True, margin=0.02)
     assert res["end"]["wns"] >= 0.02 - 1e-6
@@ -382,6 +394,75 @@ def test_swap_steps_over_a_missing_flavour(tmp_path):
     assert res["flavours_after"]["R/A"] == 0
 
 
+def _shared_netlist(n=6):
+    """A module `sub` (n inverters, two of them with escaped names) inside
+    `mid`, which the top instantiates twice: sub has four occurrences. Only
+    the LAST one (\\u_b[1]/s1) is on a long path (four more inverters before
+    the capturing flop); the others sit between flops on short paths."""
+    g = lambda i: {2: "\\g/2 ", 3: "\\g[3] "}.get(i, f"g{i}")
+    sub = ["module sub (a, y);", "  input a;", "  output y;"]
+    sub += [f"  wire n{i};" for i in range(1, n)]
+    sub += [f"  MINV_X1_R {g(i)} (.A({'a' if i == 1 else f'n{i - 1}'}), "
+            f".Y({'y' if i == n else f'n{i}'}));" for i in range(1, n + 1)]
+    mid = ["module mid (clk, d, q0, y1);", "  input clk;", "  input d;",
+           "  output q0;", "  output y1;", "  wire a0, a1, b0;",
+           "  MDFF_X1_R f0 (.CK(clk), .D(d), .Q(a0));",
+           "  sub s0 (.a(a0), .y(a1));",
+           "  MDFF_X1_R f1 (.CK(clk), .D(a1), .Q(q0));",
+           "  MDFF_X1_R f2 (.CK(clk), .D(d), .Q(b0));",
+           "  sub s1 (.a(b0), .y(y1));"]
+    top = ["module top (clk, d, q0, q1, q2, q3);", "  input clk;",
+           "  input d;", "  output q0;", "  output q1;", "  output q2;",
+           "  output q3;", "  wire ya, yb, e1, e2, e3, e4;",
+           "  mid u_a (.clk(clk), .d(d), .q0(q0), .y1(ya));",
+           "  MDFF_X1_R fa (.CK(clk), .D(ya), .Q(q1));",
+           "  mid \\u_b[1]  (.clk(clk), .d(d), .q0(q2), .y1(yb));",
+           "  MINV_X1_R h1 (.A(yb), .Y(e1));", "  MINV_X1_R h2 (.A(e1), .Y(e2));",
+           "  MINV_X1_R h3 (.A(e2), .Y(e3));", "  MINV_X1_R h4 (.A(e3), .Y(e4));",
+           "  MDFF_X1_R fb (.CK(clk), .D(e4), .Q(q3));"]
+    return "\n".join(sub + ["endmodule"] + mid + ["endmodule"] + top
+                     + ["endmodule"]) + "\n"
+
+
+@pytest.mark.skipif(not _have_sta(), reason="no OpenSTA (docker image or "
+                    "$OPENSTA)")
+def test_swap_changes_every_occurrence_of_a_shared_module(tmp_path):
+    """A module instantiated more than once has one definition in the
+    written netlist, so a swap changes the cell in every occurrence: the
+    swap's own slack is the slack of the netlist it writes (timed again from
+    the file), with and without recovery. Changing one occurrence only (the
+    one on the long path, not the one write_verilog writes) lost the swap:
+    the swap reported a met clock and the netlist it wrote failed it."""
+    lib = tmp_path / "lib"
+    subprocess.run([sys.executable, "-I", str(MINI / "lib/make_libs.py"),
+                    str(lib)], check=True, capture_output=True)
+    libs = [lib / f"mini_{v}_0p75v_tt.lib" for v in ("rvt", "lvt", "slvt")]
+    nl = tmp_path / "shared.v"
+    nl.write_text(_shared_netlist())
+    tokens, fre = ["R", "L", "S"], r"_([RLS])$"
+
+    def run(src, tag, period, **kw):
+        return vtswap.swap(src, "top", tmp_path / f"{tag}.v", libs, tokens,
+                           fre, vtswap.sdc_for(period, "clk", ["d"]), **kw)
+    res0 = run(nl, "probe", 5000, max_iter=0, recover=False)
+    assert res0["shared_modules"] == {"modules": 2, "occurrences": 6}
+    period = int((5.0 - res0["start"]["wns"]) * 1000 * 0.85)
+    for recover in (False, True):
+        tag = f"out_{recover}"
+        res = run(nl, tag, period, recover=recover)
+        assert res["start"]["wns"] < 0 and res["up"]
+        assert res["end"]["wns"] >= 0
+        again = run(tmp_path / f"{tag}.v", f"again_{recover}", period,
+                    max_iter=0, recover=False)
+        assert again["start"]["wns"] == pytest.approx(res["end"]["wns"],
+                                                      abs=1e-6)
+        assert again["start"]["tns"] == pytest.approx(res["end"]["tns"],
+                                                      abs=1e-6)
+        # One definition of sub: its cells moved (it is on the long path).
+        sub = (tmp_path / f"{tag}.v").read_text().split("endmodule")[0]
+        assert re.search(r"MINV_X1_[LS] ", sub)
+
+
 def test_ladder_char_reads_a_two_axis_ladder(tmp_path, capsys):
     """scripts/mvt/ladder_char.py on the invented two-axis libraries: B is
     faster than A for more leakage, at the same area."""
@@ -465,3 +546,64 @@ def test_sta_problems_macros_are_black_boxes_cells_are_errors():
         == ([], {"sram_x"})
     # no flavour regex: every missing module stays an error
     assert vtswap.sta_problems("module sram_x not found", "")[0] == ["module sram_x not found"]
+
+
+def test_rail_flavour_counts_line_scan():
+    # the rails' lines picked by one regex scan (a netlist with \n line
+    # breaks only) are the ones splitlines() and a match per line pick
+    fl = {"VA": {"tokens": ["R", "L"], "re": r"_([A-Z])$"},
+          "VB": {"tokens": ["R", "L"], "re": r"_([A-Z])$"}, "VC": None}
+    text = ("module m (a);\n  VA__INV_R u1 (.A(a));\n\tVA__INV_L u2 (.A(a));\n"
+            "  VB__BUF_R \\u3[0] (.A(a));\n  VA__X\n  VB__INV_L u4\n (.A(a));\n"
+            "  VAX__INV_L u5 (.A(a));\n  // VA__INV_L u6 (.A(a));\nendmodule")
+    got = vtswap.rail_flavour_counts(text, fl)
+    assert got == {"VA.R": 1, "VA.L": 1, "VB.R": 1, "VB.L": 0}
+    # another line boundary: the line-by-line way, the same counts here
+    assert vtswap.rail_flavour_counts(text.replace("\n", "\r\n"), fl) == got
+
+
+def test_parse_recover_batch():
+    s = vtswap.parse_vt_swap({}, "f")
+    assert (s.recover_batch, s.recover_batch_max) == (256, 8192)
+    s = vtswap.parse_vt_swap({"recover_batch": 64, "recover_batch_max": 64}, "f")
+    assert (s.recover_batch, s.recover_batch_max) == (64, 64)
+    for bad in ({"recover_batch": 0}, {"recover_batch": "x"}, {"recover_batch_max": True},
+                {"recover_batch": 512, "recover_batch_max": 256}):
+        with pytest.raises(VtSwapError, match="recover_batch"):
+            vtswap.parse_vt_swap(bad, "f")
+
+
+def test_parse_recover_slack_ps():
+    assert vtswap.parse_vt_swap({}, "f").recover_slack_ps is None
+    assert vtswap.parse_vt_swap({"recover_slack_ps": 50}, "f").recover_slack_ps == 50.0
+    with pytest.raises(VtSwapError, match="recover_slack_ps"):
+        vtswap.parse_vt_swap({"recover_slack_ps": "x"}, "f")
+
+
+@pytest.mark.skipif(not _have_sta(), reason="no OpenSTA (docker image or "
+                    "$OPENSTA)")
+def test_recover_slack_limits_recovery_to_cells_with_slack(tmp_path):
+    """recover_slack: recovery tries only cells (groups) whose worst pin
+    slack is at least the value. The netlist starts all-LVT on a generous
+    clock: without the filter (or with a low one) recovery takes cells back to
+    RVT; with a filter above every cell's slack it tries none and the netlist
+    stays as it was."""
+    lib = tmp_path / "lib"
+    subprocess.run([sys.executable, "-I", str(MINI / "lib/make_libs.py"),
+                    str(lib)], check=True, capture_output=True)
+    libs = [lib / f"mini_{v}_0p75v_tt.lib" for v in ("rvt", "lvt", "slvt")]
+    nl = tmp_path / "lvt.v"
+    nl.write_text(re.sub(r"_R ", "_L ", _shared_netlist()))
+    tokens, fre = ["R", "L", "S"], r"_([RLS])$"
+
+    def run(tag, rs):
+        return vtswap.swap(nl, "top", tmp_path / f"{tag}.v", libs, tokens, fre,
+                           vtswap.sdc_for(5000, "clk", ["d"]), recover=True,
+                           recover_slack=rs)
+    every = run("every", None)
+    low = run("low", 0.0)
+    high = run("high", 100.0)
+    assert every["down"] and low["down"]
+    assert len(low["down"]) == len(every["down"])
+    assert not high["down"] and high["instances_changed"] == 0
+    assert every["end"]["wns"] >= 0 and low["end"]["wns"] >= 0

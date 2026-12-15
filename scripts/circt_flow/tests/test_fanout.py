@@ -136,7 +136,7 @@ def test_modules_are_buffered_on_their_own_rail():
     assert set(per) == {"dom"} and per["dom"]["rail"] == "LV"
     assert per["dom"]["nets"] == 1 and per["dom"]["buffers"] == 3
     # A submodule input fanning out inside it is buffered there; the top's
-    # own inputs are not.
+    # own inputs are too with port_driven (the default), and not without.
     res = ["module res (x, a);", "  input [1:0] x;", "  input a;"]
     res += [f"  INV r{i} (.A(x[1]), .Y());" for i in range(20)]
     res += [f"  INV q{i} (.A(a), .Y());" for i in range(20)]
@@ -145,9 +145,13 @@ def test_modules_are_buffered_on_their_own_rail():
         ["module top (a);", "  input a;"]
         + [f"  INV p{i} (.A(a), .Y());" for i in range(20)]
         + ["  res u (.x(2'b0), .a(a));", "endmodule"]) + "\n"
+    old = fanout.FanoutSpec(cell="BUF", max_fanout=8, port_driven=False)
     _, per2 = fanout.buffer_modules(t2, "top", {"res": "HV", "top": "HV"},
-                                    {"HV": CELLS}, spec)
+                                    {"HV": CELLS}, old)
     assert set(per2) == {"res"} and per2["res"]["nets"] == 2
+    _, per3 = fanout.buffer_modules(t2, "top", {"res": "HV", "top": "HV"},
+                                    {"HV": CELLS}, spec)
+    assert set(per3) == {"res", "top"} and per3["top"]["worst_fanout"] == 21
     i = out.index("module top")
     assert out[i:] == text[text.index("module top"):]
     assert out.count("BUF fob_b") == 3 and "assign o = h;" in out
@@ -323,3 +327,225 @@ def test_stage_buffers_a_hierarchical_netlist_per_module(tmp_path, monkeypatch):
     out = nl.read_text()
     assert out.count("BUF fob_b") == rec["buffers"]
     assert (synth / "top_prebuf_openroad.v").read_text().count("BUF") == 0
+
+
+# port_driven: submodule ports as drivers and loads, module input ports as drivers
+from circt_flow import vnetlist as vn   # noqa: E402
+
+SPEC8 = fanout.FanoutSpec(cell="BUF", max_fanout=8)
+
+
+def _pin_dir(mods):
+    def f(cell, pin):
+        if cell in CELLS:
+            return CELLS[cell].pins.get(pin)
+        return mods[cell].decls[pin].kind
+    return f
+
+
+def _check_tree(out, module, root, limit):
+    """In `module` of `out`: every net drives at most `limit` pins, and every
+    load of the original net `root` (a vnetlist endpoint driving it) reaches
+    it through BUF instances only. Returns the number of loads reached."""
+    mods = vn.parse(out)
+    mod = mods[module]
+    nets, where = vn.connectivity(mod, _pin_dir(mods))
+    inst_cell = {i.name: i.cell for i in mod.instances}
+    seen, reached = set(), 0
+    for n in nets.values():
+        if id(n) in seen:
+            continue
+        seen.add(id(n))
+        pins = [ep for ep in n.loads if ep[0] == "pin"]
+        if any(ep[2] == "CK" for ep in pins):
+            continue                          # a clock net: CTS's
+        assert len(pins) <= limit, (n.bits, len(pins))
+        if n.driver is None:
+            continue
+        for ep in pins:
+            if inst_cell[ep[1]] == "BUF":
+                continue
+            drv = n.driver
+            while drv[0] == "pin" and inst_cell[drv[1]] == "BUF":
+                drv = nets[where[("pin", drv[1], "A", 0)]].driver
+            if drv == root:
+                reached += 1
+    return reached
+
+
+def _residual_reset(n_loads, n_subs, sub_pin="  sink s{i} (.r(rst), .v({{rst, 1'b0}}));"):
+    """A parent whose reset `rst` comes from the output port of an outlined
+    residual module (one inverter inside), loaded by flops and submodules."""
+    res = ["module top_residual (rst_ni, out8);", "  input rst_ni;", "  output out8;",
+           "  INV g (.A(rst_ni), .Y(out8));", "endmodule"]
+    sink = ["module sink (r, v);", "  input r;", "  input [1:0] v;",
+            "  INV k (.A(r), .Y());", "  INV j (.A(v[1]), .Y());", "endmodule"]
+    top = ["module top (clk, rst_ni, d);", "  input clk;", "  input rst_ni;", "  input d;",
+           "  wire rst;", "  top_residual u_residual (.rst_ni(rst_ni), .out8(rst));"]
+    top += [f"  DFF f{i} (.CK(clk), .D(rst), .Q());" for i in range(n_loads)]
+    top += [sub_pin.format(i=i) for i in range(n_subs)]
+    top += ["endmodule"]
+    return "\n".join(res + sink + top) + "\n"
+
+
+def test_net_driven_by_a_submodule_output_gets_a_tree():
+    text = _residual_reset(40, 12)
+    rails = {"top": "R", "top_residual": "R", "sink": "R"}
+    out, per = fanout.buffer_modules(text, "top", rails, {"R": CELLS}, SPEC8)
+    # 40 flop pins + 12 x (r and one bit of v): 64 loads, driven by the residual's port
+    assert per["top"]["nets"] == 1 and per["top"]["worst_fanout"] == 64
+    assert per["top"]["largest"][0]["net"] == "rst"
+    root = ("pin", "u_residual", "out8", 0)
+    assert _check_tree(out, "top", root, 8) == 64
+    # The submodule pins moved into the tree; the bus keeps its constant bit.
+    assert re.search(r"sink s3 \(\.r\(fob_n\d+\), \.v\(\{fob_n\d+, 1'b0\}\)\)", out)
+    # The residual and the sinks are untouched (nothing over the limit inside).
+    assert out[:out.index("module top (")] == text[:text.index("module top (")]
+    # port_driven off: the earlier view (no driver, never buffered)
+    off = fanout.FanoutSpec(cell="BUF", max_fanout=8, port_driven=False)
+    out0, per0 = fanout.buffer_modules(text, "top", rails, {"R": CELLS}, off)
+    assert per0 == {} and out0 == text
+
+
+def test_whole_bus_and_escaped_connections_are_rewritten_bit_by_bit():
+    text = _residual_reset(0, 20, "  sink \\s/{i}  (.r(d), .v(bus{i}));")
+    text = text.replace("  wire rst;", "  wire rst;\n" + "".join(
+        f"  wire [1:0] bus{i};\n  assign bus{i} = {{rst, d}};\n" for i in range(20)))
+    out, per = fanout.buffer_modules(text, "top", {"top": "R", "top_residual": "R", "sink": "R"},
+                                     {"R": CELLS}, SPEC8)
+    assert {"net": "rst", "fanout": 20} in per["top"]["largest"]
+    assert _check_tree(out, "top", ("pin", "u_residual", "out8", 0), 8) == 20
+    # bus{i} = {rst, d} is an alias: both bits of the whole-bus pin move, each to its own tree
+    # (the primary input d drives 20 r pins and 20 bus bits); the assign stays.
+    assert re.search(r"\\s/7  \(\.r\(fob_n\d+\), \.v\(\{fob_n\d+, fob_n\d+\}\)\)", out)
+    assert "assign bus7 = {rst, d};" in out
+    assert per["top"]["nets"] == 2
+    assert _check_tree(out, "top", ("port", "d", None), 8) == 40
+
+
+def test_escaped_net_in_a_rewritten_concatenation_keeps_its_blank():
+    text = _residual_reset(0, 12, "  sink s{i} (.r(d), .v({{\\r/x , 1'b1}}));")
+    text = text.replace("wire rst;", "wire \\r/x ;").replace(".out8(rst)", ".out8(\\r/x )")
+    out, per = fanout.buffer_modules(text, "top", {"top": "R", "top_residual": "R", "sink": "R"},
+                                     {"R": CELLS}, SPEC8)
+    assert {"net": "\\r/x ", "fanout": 12} in per["top"]["largest"]
+    assert re.search(r"\.v\(\{fob_n\d+, 1'b1\}\)", out)
+    assert _check_tree(out, "top", ("pin", "u_residual", "out8", 0), 8) == 12
+
+
+def test_one_port_to_one_port_is_left_alone():
+    """A net from one submodule's output to one other submodule's input has
+    one load: left alone; its loads are buffered inside the receiving module."""
+    sink = ["module wide (r);", "  input r;"] + [f"  INV k{i} (.A(r), .Y());" for i in range(30)] \
+        + ["endmodule"]
+    res = ["module top_residual (a, y);", "  input a;", "  output y;",
+           "  INV g (.A(a), .Y(y));", "endmodule"]
+    top = ["module top (a);", "  input a;", "  wire w;",
+           "  top_residual u_residual (.a(a), .y(w));", "  wide u_w (.r(w));", "endmodule"]
+    text = "\n".join(sink + res + top) + "\n"
+    out, per = fanout.buffer_modules(text, "top", {"top": "R", "top_residual": "R", "wide": "R"},
+                                     {"R": CELLS}, SPEC8)
+    assert set(per) == {"wide"} and per["wide"]["worst_fanout"] == 30
+    assert out[out.index("module top ("):] == text[text.index("module top ("):]
+
+
+def test_submodule_clock_ports_are_left_to_cts():
+    """A gated clock that a submodule drives into other submodules' clock
+    ports (two levels down) is a clock net: no tree, though no clock pin is
+    in the module itself."""
+    leaf = ["module leaf (c, d);", "  input c;", "  input d;",
+            "  DFF r (.CK(c), .D(d), .Q());", "endmodule"]
+    mid = ["module mid (ck, d);", "  input ck;", "  input d;",
+           "  leaf l (.c(ck), .d(d));", "endmodule"]
+    icg = ["module gate (ci, co);", "  input ci;", "  output co;",
+           "  BUF g (.A(ci), .Y(co));", "endmodule"]
+    top = ["module top (clk, d);", "  input clk;", "  input d;", "  wire gck;",
+           "  gate u_g (.ci(clk), .co(gck));"]
+    top += [f"  mid m{i} (.ck(gck), .d(d));" for i in range(30)] + ["endmodule"]
+    text = "\n".join(leaf + mid + icg + top) + "\n"
+    rails = {"top": "R", "mid": "R", "leaf": "R", "gate": "R"}
+    out, per = fanout.buffer_modules(text, "top", rails, {"R": CELLS}, SPEC8)
+    # gck stays; d (a primary input to 30 data ports) is buffered
+    assert set(per) == {"top"} and per["top"]["nets"] == 1
+    assert per["top"]["largest"][0]["net"] == "d"
+    assert out.count(".ck(gck)") == 30
+
+
+def test_submodule_on_another_rail_never_joins_a_tree():
+    text = _residual_reset(40, 12)
+    rails = {"top": "R", "top_residual": "LV", "sink": "LV"}
+    out, per = fanout.buffer_modules(text, "top", rails, {"R": CELLS, "LV": CELLS}, SPEC8)
+    assert per == {} and out == text        # driver on LV: rst left alone
+    text2 = text.replace(".out8(rst)", ".out8()").replace("  wire rst;",
+                         "  wire rst;\n  DFF src (.CK(clk), .D(d), .Q(rst));")
+    out2, per2 = fanout.buffer_modules(text2, "top", {"top": "R", "top_residual": "R", "sink": "LV"},
+                                       {"R": CELLS, "LV": CELLS}, SPEC8)
+    # the 40 flops are buffered; the LV sinks' pins stay on the root net
+    assert per2["top"]["worst_fanout"] == 40
+    assert out2.count("sink s3 (.r(rst), .v({rst, 1'b0}))") == 1
+
+
+def test_multi_driver_through_a_submodule_is_left_alone():
+    text = _residual_reset(40, 0).replace("  wire rst;",
+                                          "  wire rst;\n  DFF src (.CK(clk), .D(d), .Q(rst));")
+    out, per = fanout.buffer_modules(text, "top", {"top": "R", "top_residual": "R", "sink": "R"},
+                                     {"R": CELLS}, SPEC8)
+    assert per == {} and out == text
+
+
+def test_buffer_fanout_parses_its_own_module_for_submodules():
+    text = _residual_reset(20, 0)
+    mods = vn.parse(text)
+    top = text[text.index("module top ("):]
+    subs = {"top_residual": fanout.SubModule(mods["top_residual"])}
+    out, st = fanout.buffer_fanout(top, CELLS, "BUF", "A", "Y", 8, submodules=subs)
+    assert st.nets == 1 and st.worst_fanout == 20
+    assert fanout.buffer_fanout(top, CELLS, "BUF", "A", "Y", 8)[1].nets == 0
+
+
+def test_flat_run_buffers_primary_inputs_unless_port_driven_off(tmp_path, monkeypatch):
+    from circt_flow import intent, profile
+    lines = ["module top (clk, rst);", "  input clk;", "  input rst;"]
+    lines += [f"  DFF f{i} (.CK(clk), .D(rst), .Q());" for i in range(30)] + ["endmodule"]
+    synth = tmp_path / "1_synth"
+    synth.mkdir()
+    nl = synth / "top_openroad.v"
+    monkeypatch.setattr(profile, "load", lambda p: SimpleNamespace(libs_at=lambda rail=None: []))
+    monkeypatch.setattr(intent, "liberty_cells", lambda libs, only=None: CELLS)
+    cfg = SimpleNamespace(openroad_netlist=nl, out_dir=tmp_path, synth_dir=synth,
+                          design=SimpleNamespace(profile="p", rail=None, top_module="top"))
+    for pd, nets in ((True, 1), (False, 0)):
+        nl.write_text("\n".join(lines) + "\n")
+        rec = fanout.run(cfg, fanout.FanoutSpec(cell="BUF", max_fanout=8, port_driven=pd))
+        assert rec["nets"] == nets      # clk (clock pins) never
+
+
+def test_parse_spec_port_driven_key():
+    assert fanout.parse_spec(None, {"cell": "BUF"}, "t").port_driven is True
+    assert fanout.parse_spec({"cell": "BUF", "port_driven": False}, None, "t").port_driven is False
+    assert fanout.parse_spec({"cell": "BUF", "port_driven": False},
+                             {"port_driven": True}, "t").port_driven is True
+    with pytest.raises(KeyError, match="port_driven"):
+        fanout.parse_spec(None, {"cell": "BUF", "port_driven": "no"}, "t")
+
+
+def test_a_constant_submodule_output_is_not_a_driver():
+    """An outlined residual module that only assigns constants (ABC's tie-offs)
+    drives nothing: the parent's net is a constant net, left alone, also
+    through an assign copy inside and a module nested one level deeper."""
+    res = ["module top_residual (o, p);", "  output [1:0] o;", "  output p;", "  wire w;",
+           "  assign o = 2'h1;", "  assign w = 1'b0;", "  assign p = w;", "endmodule"]
+    mid = ["module mid (q);", "  output q;", "  top_residual r (.o(), .p(q));", "endmodule"]
+    top = ["module top (clk);", "  input clk;", "  wire [1:0] c;", "  wire n;",
+           "  top_residual u_residual (.o(c), .p());", "  mid u_mid (.q(n));"]
+    top += [f"  DFF f{i} (.CK(clk), .D(c[{i % 2}]), .Q());" for i in range(40)]
+    top += [f"  DFF g{i} (.CK(clk), .D(n), .Q());" for i in range(40)]
+    top += ["endmodule"]
+    text = "\n".join(res + mid + top) + "\n"
+    rails = {"top": "R", "top_residual": "R", "mid": "R"}
+    out, per = fanout.buffer_modules(text, "top", rails, {"R": CELLS}, SPEC8)
+    assert per == {} and out == text
+    # the same residual output computed by a cell is a driver
+    text2 = text.replace("  assign w = 1'b0;", "  INV k (.A(1'b1), .Y(w));")
+    _, per2 = fanout.buffer_modules(text2, "top", rails, {"R": CELLS}, SPEC8)
+    assert [x["net"] for x in per2["top"]["largest"]] == ["n"]

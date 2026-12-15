@@ -567,3 +567,21 @@ def test_power_run_stops_before_elaboration_without_a_clock_port(monkeypatch, tm
                                                                  dont_gate_names=()))
     with pytest.raises(PowerError, match="no clock port.*per-mode SDCs"):
         power.run(cfg)
+
+
+def test_instances_at_named_positions():
+    # stitch tries a part module's instance pattern only where a line names
+    # the module (_named_in): the same instances as a scan of the whole body
+    body = ("\n\n  lo_blk u_a (.clk(clk), .a(x));\n"
+            "  lo_blk_x u_b (.a(y));\n"
+            "\n   \n  lo_blk\n    u_c (.a(z)\n   );\n"
+            "  lo_blk u_d broken\n  hi_blk u_e (\n .in0(a), // c\n .out0(b));\n"
+            "  lo_blk #(.W(2)) u_f (.a(w));\n  wire lo_blk_q;\n lo_blk\tu_g();\n")
+    names = ["lo_blk", "hi_blk", "lo_blk_x", "other"]
+    at = power._named_in({"b": body}, names)["b"]
+    assert sorted(at) == ["hi_blk", "lo_blk", "lo_blk_x"]
+    for n in names:
+        assert power._instances_of(body, n, at.get(n, [])) == \
+            power._instances_of(body, n), n
+    assert [i for i, _ in power._instances_of(body, "lo_blk", at["lo_blk"])] \
+        == ["u_a", "u_c", "u_f", "u_g"]
